@@ -92,6 +92,9 @@ describe('transfers store reducers', () => {
     expect(merged.map((i) => i.key)).toEqual([initial[0].key, initial[1].key]);
     expect(merged[0].upRate).toBe(80_000);
     expect(merged[0].peers).toBe(2);
+    // Share progress carries the uploaded bytes in `done`.
+    expect(merged[0].uploadedBytes).toBe(1000);
+    expect(merged[1].uploadedBytes).toBe(initial[1].uploadedBytes);
     expect(merged[1].doneBytes).toBe(1200);
     expect(merged[1].downRate).toBe(45_000);
     expect(merged[1].upRate).toBe(5_000);

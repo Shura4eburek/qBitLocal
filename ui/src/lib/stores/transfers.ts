@@ -165,6 +165,9 @@ export function mergeProgressBatch(
       state: nextState,
       doneBytes: nextDone,
       totalBytes: nextTotal,
+      // For a share the core reports the uploaded bytes in `done`.
+      uploadedBytes:
+        item.kind === 'share' ? Math.max(item.uploadedBytes, p.done) : item.uploadedBytes,
       downRate: isIdle ? 0 : Math.max(0, p.down_rate),
       upRate: isIdle ? 0 : Math.max(0, p.up_rate),
       etaS: isIdle ? null : (p.eta_s ?? null),
@@ -324,6 +327,21 @@ export async function openDownloadFolder(id: string): Promise<void> {
   await api.downloadOpenFolder({ id });
 }
 
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Reloads the lists once when an event mentions a transfer the store does not know yet
+ * (restored at start, started outside the UI). `pending:` ids are shares being imported. */
+function refreshIfUnknown(refs: { id: string; kind?: TransferKind }[]): void {
+  if (refreshTimer) return;
+  const known = new Set(get(rawItems).map((i) => i.id));
+  const unknown = refs.some((r) => !r.id.startsWith('pending:') && !known.has(r.id));
+  if (!unknown) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    void refreshTransfers().catch(() => {});
+  }, 300);
+}
+
 export async function initTransfersStore(): Promise<UnlistenFn> {
   const unlisteners: UnlistenFn[] = [];
 
@@ -331,11 +349,13 @@ export async function initTransfersStore(): Promise<UnlistenFn> {
     unlisteners.push(
       await events.onTransferProgress((batch) => {
         rawItems.update((items) => mergeProgressBatch(items, batch));
+        refreshIfUnknown(batch);
       }),
     );
     unlisteners.push(
       await events.onTransferState((event) => {
         rawItems.update((items) => mergeStateEvent(items, event));
+        refreshIfUnknown([event]);
       }),
     );
   } catch {

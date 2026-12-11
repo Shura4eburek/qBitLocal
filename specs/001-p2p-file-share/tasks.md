@@ -85,16 +85,16 @@ description: "Task list for qBitLocal — P2P-обмен файлами и по�
 
 ### Tests
 
-- [ ] T034 [P] [US2] Integration `crates/qbl-core/tests/swarm.rs`: B скачал, A приостановил отдачу → C докачивает у B; `Stopped` от A → B перестаёт отдавать; поддельный `Stopped` (чужая подпись) игнорируется
-- [ ] T035 [P] [US2] Integration `crates/qbl-core/tests/limits.rs`: `max_peers_per_share=1` → второй клиент получает busy и встаёт в `Queued`, затем подключается после освобождения; idle-отключение по тайм-ауту (тестовый тайм-аут 1 с)
+- [x] T034 [P] [US2] Integration `crates/qbl-core/tests/swarm.rs`: B скачал, A приостановил отдачу → C докачивает у B; `Stopped` от A → B перестаёт отдавать; поддельный `Stopped` (чужая подпись) игнорируется
+- [x] T035 [P] [US2] Integration `crates/qbl-core/tests/limits.rs`: `max_peers_per_share=1` → второй клиент получает busy и встаёт в `Queued`, затем подключается после освобождения; idle-отключение по тайм-ауту (тестовый тайм-аут 1 с)
 
 ### Implementation
 
-- [ ] T036 [US2] `crates/qbl-core/src/swarm.rs`: gossip-топик `blake3("qbl/share" || root_hash)`, шифрование ключом из root_hash, сообщения `Have{endpoint_id, have_bytes}`, `Gone{endpoint_id}`, `Stopped{root_hash, signature}` (проверка подписи исходного отправителя из приглашения); динамический список провайдеров для Downloader; раздача рою после завершения (`keep_seeding_after_complete`)
-- [ ] T037 [US2] `crates/qbl-core/src/hello.rs`: ALPN `qbl/hello/1` — обмен ником/версией, ответ `Busy{queue_pos}`
-- [ ] T038 [US2] `crates/qbl-core/src/limits.rs` (часть соединений): счётчики `max_connections_total`/`max_peers_per_share`, отказ сверх лимита через provider-хук (по выводу T009), FIFO-очередь ожидающих, idle-отключение > `idle_disconnect_min`, QUIC max_idle_timeout 60 с
-- [ ] T039 [US2] Пиры раздачи: `crates/qbl-core/src/share.rs` + `download.rs` — `peers_of(id)` → PeerDto (ник, conn_type, rtt, скорости, прогресс, Active/Queued/Idle), события `PeersUpdate` раз в 1 с для открытой раздачи; команда `peers_of` в `src-tauri/src/commands.rs`
-- [ ] T040 [US2] Экран `ui/src/routes/ShareDetail.svelte`: детали раздачи/загрузки, вкладка «Участники» (таблица пиров, бейджи типа соединения, статус «В очереди»), кнопка «Остановить раздачу» с подтверждением
+- [x] T036 [US2] `crates/qbl-core/src/swarm.rs`: gossip-топик `blake3("qbl/share" || root_hash)`, шифрование ключом из root_hash, сообщения `Have{endpoint_id, have_bytes}`, `Gone{endpoint_id}`, `Stopped{root_hash, signature}` (проверка подписи исходного отправителя из приглашения); динамический список провайдеров для Downloader; раздача рою после завершения (`keep_seeding_after_complete`)
+- [x] T037 [US2] `crates/qbl-core/src/hello.rs`: ALPN `qbl/hello/1` — обмен ником/версией, ответ `Busy{queue_pos}`
+- [x] T038 [US2] `crates/qbl-core/src/limits.rs` (часть соединений): счётчики `max_connections_total`/`max_peers_per_share`, отказ сверх лимита через provider-хук (по выводу T009), FIFO-очередь ожидающих, idle-отключение > `idle_disconnect_min`, QUIC max_idle_timeout 60 с
+- [x] T039 [US2] Пиры раздачи: `crates/qbl-core/src/share.rs` + `download.rs` — `peers_of(id)` → PeerDto (ник, conn_type, rtt, скорости, прогресс, Active/Queued/Idle), события `PeersUpdate` раз в 1 с для открытой раздачи; команда `peers_of` в `src-tauri/src/commands.rs`
+- [x] T040 [US2] Экран `ui/src/routes/ShareDetail.svelte`: детали раздачи/загрузки, вкладка «Участники» (таблица пиров, бейджи типа соединения, статус «В очереди»), кнопка «Остановить раздачу» с подтверждением
 
 **Checkpoint**: US1 + US2 работают.
 

@@ -16,6 +16,7 @@
 | `download_pause` / `download_resume` / `download_remove` | `{ id, delete_files? }` | — |
 | `download_open_folder` | `{ id }` | — |
 | `peers_of` | `{ id }` | `PeerDto[]` |
+| `peers_watch` | `{ id: string \| null }` | — (какая раздача/загрузка открыта в UI; для неё `peers://update` раз в 1 с, `null` — ни одной) |
 | `room_create` | `{ name, member_limit? }` | `RoomDto` (с `id_text`) |
 | `room_join` | `{ id_text }` | `RoomDto` |
 | `room_list` | — | `RoomDto[]` |
@@ -33,8 +34,13 @@
 |---|---|---|
 | `transfer://progress` | `{ id, kind: share|download, state, done, total, down_rate, up_rate, eta_s, peers }[]` | батч раз в 500 мс |
 | `transfer://state` | `{ id, state, error? }` | на изменение |
-| `peers://update` | `{ id, peers: PeerDto[] }` | раз в 1 с для открытой раздачи |
+| `peers://update` | `{ id, peers: PeerDto[] }` | раз в 1 с для раздачи из `peers_watch` |
 | `room://event` | `RoomEventDto` | на событие |
 | `room://presence` | `{ id, online: {endpoint_id, nickname}[] }` | на изменение |
 | `app://open-invite` | `{ text }` | двойной клик по .qbl / qbl:// |
 | `net://status` | как `net_status` | на изменение |
+
+## Notes (US2)
+- `PeerDto { endpoint_id, nickname|null, conn_type: Direct|Relay|Mixed|None, rtt_ms|null, down_rate, up_rate, progress: 0..1|null, state: Active|Queued|Idle }`. Для раздачи — получатели (Queued = ждёт слота в очереди `max_peers_per_share`), для загрузки — источники (отправитель и сидеры роя).
+- `DownloadDto.queuePos: number|null` — позиция в очереди у источника, когда `state = Queued` (все источники заняты, лимит соединений).
+- Остановка раздачи (`share_stop`) рассылает рою подписанный `Stopped`: сидеры перестают отдавать, у получателей файлы остаются.

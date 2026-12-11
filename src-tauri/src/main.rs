@@ -89,7 +89,10 @@ async fn forward_events(app: AppHandle, node: Node) {
             CoreEvent::PeersUpdate { id, peers } => {
                 app.emit("peers://update", json!({ "id": id, "peers": peers }))
             }
-            CoreEvent::RoomEvent(v) => app.emit("room://event", v),
+            CoreEvent::RoomEvent(v) => {
+                notify_room_message(&app, &node, &v);
+                app.emit("room://event", v)
+            }
             CoreEvent::RoomPresence { id, online } => {
                 app.emit("room://presence", json!({ "id": id, "online": online }))
             }
@@ -130,6 +133,49 @@ async fn notify_completed(app: &AppHandle, node: &Node, id: &str) {
     if let Err(e) = app.notification().builder().title(title).body(name).show() {
         tracing::warn!("notification failed: {e}");
     }
+}
+
+/// A fresh chat message of someone else while the window is not focused.
+fn notify_room_message(app: &AppHandle, node: &Node, ev: &serde_json::Value) {
+    if !node.settings().notifications || ev["mine"] == true || ev["body"]["type"] != "Chat" {
+        return;
+    }
+    // Catch-up after being offline brings old messages: do not notify them.
+    let fresh = ev["wall_time"]
+        .as_u64()
+        .is_some_and(|t| qbl_now().saturating_sub(t) < 120);
+    let focused = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    if !fresh || focused {
+        return;
+    }
+    let room = ev["room"].as_str().unwrap_or_default();
+    let room_name = node
+        .room_list()
+        .ok()
+        .and_then(|l| l.into_iter().find(|r| r.id == room))
+        .map(|r| r.name)
+        .unwrap_or_default();
+    let author = ev["author_nickname"].as_str().unwrap_or("?");
+    let text: String = ev["body"]["text"].as_str().unwrap_or_default().chars().take(200).collect();
+    if let Err(e) = app
+        .notification()
+        .builder()
+        .title(room_name)
+        .body(format!("{author}: {text}"))
+        .show()
+    {
+        tracing::warn!("notification failed: {e}");
+    }
+}
+
+fn qbl_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
 }
 
 fn main() {
@@ -210,6 +256,18 @@ fn main() {
             commands::download_open_folder,
             commands::peers_of,
             commands::peers_watch,
+            commands::room_create,
+            commands::room_join,
+            commands::room_list,
+            commands::room_leave,
+            commands::room_messages,
+            commands::room_send,
+            commands::room_share_file,
+            commands::room_download_file,
+            commands::room_remove_file,
+            commands::room_files,
+            commands::room_presence,
+            commands::room_mark_read,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the app");

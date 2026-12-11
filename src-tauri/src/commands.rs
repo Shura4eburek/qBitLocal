@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use qbl_core::events::{ConnType, PeerInfo};
+use qbl_core::events::{ConnType, OnlinePeer, PeerInfo};
+use qbl_core::room::{RoomFile, RoomInfo};
+use serde_json::Value;
 use qbl_core::invite::InviteV1;
 use qbl_core::store::{DownloadRecord, DownloadState};
 use qbl_core::{IdentityInfo, NetStatus, Node, Settings, id_to_hex};
@@ -183,4 +185,89 @@ pub async fn peers_of(state: State<'_, AppState>, id: String) -> CmdResult<Vec<P
 #[tauri::command]
 pub fn peers_watch(state: State<'_, AppState>, id: Option<String>) -> CmdResult<()> {
     Ok(state.node.watch_peers(id.as_deref())?)
+}
+
+// --- Rooms ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn room_create(
+    state: State<'_, AppState>,
+    name: String,
+    member_limit: Option<u8>,
+) -> CmdResult<RoomInfo> {
+    Ok(state.node.room_create(&name, member_limit).await?)
+}
+
+#[tauri::command]
+pub async fn room_join(state: State<'_, AppState>, id_text: String) -> CmdResult<RoomInfo> {
+    Ok(state.node.room_join(&id_text).await?)
+}
+
+#[tauri::command]
+pub fn room_list(state: State<'_, AppState>) -> CmdResult<Vec<RoomInfo>> {
+    Ok(state.node.room_list()?)
+}
+
+#[tauri::command]
+pub async fn room_leave(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    Ok(state.node.room_leave(&id).await?)
+}
+
+#[tauri::command]
+pub fn room_messages(
+    state: State<'_, AppState>,
+    id: String,
+    before: Option<String>,
+    limit: usize,
+) -> CmdResult<Vec<Value>> {
+    Ok(state.node.room_messages(&id, before.as_deref(), limit)?)
+}
+
+#[tauri::command]
+pub async fn room_send(state: State<'_, AppState>, id: String, text: String) -> CmdResult<Value> {
+    Ok(state.node.room_send(&id, &text).await?)
+}
+
+#[tauri::command]
+pub async fn room_share_file(
+    state: State<'_, AppState>,
+    id: String,
+    path: PathBuf,
+) -> CmdResult<Value> {
+    Ok(state.node.room_share_file(&id, path).await?)
+}
+
+#[tauri::command]
+pub async fn room_download_file(
+    state: State<'_, AppState>,
+    id: String,
+    root_hash: String,
+    target_dir: Option<PathBuf>,
+) -> CmdResult<DownloadDto> {
+    let rec = state.node.room_download_file(&id, &root_hash, target_dir).await?;
+    Ok(download_dto(&state.node, rec).await)
+}
+
+#[tauri::command]
+pub async fn room_remove_file(
+    state: State<'_, AppState>,
+    id: String,
+    root_hash: String,
+) -> CmdResult<Value> {
+    Ok(state.node.room_remove_file(&id, &root_hash).await?)
+}
+
+#[tauri::command]
+pub async fn room_files(state: State<'_, AppState>, id: String) -> CmdResult<Vec<RoomFile>> {
+    Ok(state.node.room_files(&id).await?)
+}
+
+#[tauri::command]
+pub fn room_presence(state: State<'_, AppState>, id: String) -> CmdResult<Vec<OnlinePeer>> {
+    Ok(state.node.room_presence(&id)?)
+}
+
+#[tauri::command]
+pub fn room_mark_read(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    Ok(state.node.room_mark_read(&id)?)
 }

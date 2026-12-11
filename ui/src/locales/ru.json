@@ -1,0 +1,451 @@
+{
+  "app": {
+    "name": "qBitLocal",
+    "tagline": "Прямой P2P-обмен файлами и постоянные комнаты"
+  },
+  "common": {
+    "cancel": "Отмена",
+    "confirm": "Подтвердить",
+    "save": "Сохранить",
+    "close": "Закрыть",
+    "copy": "Скопировать",
+    "copied": "Скопировано",
+    "delete": "Удалить",
+    "pause": "Пауза",
+    "resume": "Продолжить",
+    "stop": "Остановить",
+    "openFolder": "Открыть папку",
+    "retry": "Повторить",
+    "loading": "Загрузка...",
+    "search": "Поиск",
+    "unlimited": "Без лимита",
+    "back": "Назад"
+  },
+  "nav": {
+    "transfers": "Передачи",
+    "rooms": "Комнаты",
+    "settings": "Настройки",
+    "showcase": "UI Kit"
+  },
+  "theme": {
+    "label": "Тема",
+    "light": "Светлая",
+    "dark": "Тёмная",
+    "system": "Системная"
+  },
+  "language": {
+    "label": "Язык",
+    "ru": "Русский",
+    "en": "English"
+  },
+  "network": {
+    "online": "В сети",
+    "offline": "Нет сети",
+    "direct": "Напрямую",
+    "relay": "Relay",
+    "mixed": "Смешанное",
+    "queued": "В очереди",
+    "relayCustom": "Свой relay",
+    "relayPublic": "Публичный relay",
+    "directAddrs": "{count} прям. адр.",
+    "connecting": "Подключение..."
+  },
+  "transfers": {
+    "title": "Передачи",
+    "share": "Поделиться",
+    "openInvite": "Открыть приглашение",
+    "emptyTitle": "Передач пока нет",
+    "emptyDescription": "Перетащите файл или приглашение .qbl в окно, чтобы начать обмен.",
+    "filteredEmptyTitle": "В этой категории пусто",
+    "filteredEmptyDescription": "Передач, соответствующих выбранному фильтру, пока нет.",
+    "peersCount": "{count} участн.",
+    "filesCount": "{count} файл.",
+    "eta": "Осталось {eta}",
+    "uploaded": "Отдано {size}",
+    "queuedPosition": "В очереди (позиция {pos})",
+    "openDetails": "Открыть детали",
+    "filterAll": "Все",
+    "filterShares": "Раздачи",
+    "filterDownloads": "Загрузки",
+    "kindShare": "Раздача",
+    "kindDownload": "Загрузка",
+    "copyInvite": "Скопировать приглашение",
+    "inviteCopied": "Ссылка-приглашение скопирована",
+    "folderOpened": "Папка открыта",
+    "dropTitle": "Отпустите, чтобы начать",
+    "dropHint": "Файл или папка — создать раздачу · файл .qbl — открыть приглашение",
+    "states": {
+      "Preparing": "Подготовка...",
+      "Active": "Раздаётся",
+      "Paused": "На паузе",
+      "Stopped": "Остановлена",
+      "Queued": "В очереди",
+      "Connecting": "Подключение...",
+      "Downloading": "Скачивается",
+      "WaitingForPeers": "Отправитель не в сети, ожидание",
+      "Verifying": "Проверка целостности...",
+      "Exporting": "Сохранение файлов...",
+      "Completed": "Готово",
+      "Error": "Ошибка"
+    },
+    "confirmStop": {
+      "title": "Остановить раздачу?",
+      "description": "Раздача «{name}» будет остановлена. Получатели перестанут раздавать её друг другу, но файлы у них останутся.",
+      "confirm": "Остановить раздачу"
+    },
+    "confirmRemove": {
+      "title": "Удалить загрузку?",
+      "description": "Загрузка «{name}» будет удалена из списка передач.",
+      "deleteFiles": "Также удалить скачанные файлы с диска",
+      "confirm": "Удалить"
+    }
+  },
+  "shareDetail": {
+    "back": "К передачам",
+    "tabPeers": "Участники",
+    "recipientsTitle": "Получатели",
+    "sourcesTitle": "Источники",
+    "recipientsHint": "Подключённые получатели и участники, ожидающие слот в очереди",
+    "sourcesHint": "Отправитель и сидеры роя, с которых идёт загрузка",
+    "stopShare": "Остановить раздачу",
+    "stoppedToast": "Раздача остановлена",
+    "connNone": "Нет",
+    "stats": {
+      "size": "Размер",
+      "files": "Файлов",
+      "progress": "Прогресс",
+      "uploaded": "Отдано",
+      "downSpeed": "Скорость ↓",
+      "upSpeed": "Скорость ↑",
+      "eta": "Осталось",
+      "targetDir": "Папка сохранения"
+    },
+    "table": {
+      "peer": "Участник",
+      "connection": "Соединение",
+      "rtt": "RTT",
+      "downRate": "Скорость ↓",
+      "upRate": "Скорость ↑",
+      "progress": "Прогресс",
+      "status": "Статус"
+    },
+    "peerStates": {
+      "Active": "Активен",
+      "Queued": "В очереди",
+      "Idle": "Ожидание"
+    },
+    "summary": {
+      "active": "{count} активн.",
+      "queued": "{count} в очереди",
+      "idle": "{count} в ожидании"
+    },
+    "empty": {
+      "shareTitle": "Получателей пока нет",
+      "shareDescription": "Отправьте приглашение — подключившиеся получатели появятся в этой таблице.",
+      "sharePausedDescription": "Раздача на паузе. Возобновите её, чтобы получатели снова могли подключиться.",
+      "downloadTitle": "Источников пока нет",
+      "downloadDescription": "Как только подключатся отправитель или сидеры роя, они появятся здесь.",
+      "downloadCompletedDescription": "Загрузка завершена — активные соединения с источниками закрыты."
+    },
+    "confirmStop": {
+      "title": "Остановить раздачу?",
+      "description": "Раздача «{name}» будет остановлена. Получатели перестанут раздавать её друг другу, но файлы у них останутся.",
+      "confirm": "Остановить раздачу"
+    }
+  },
+  "shareDialog": {
+    "title": "Поделиться файлами",
+    "description": "Выберите файл или папку для прямой P2P-раздачи.",
+    "pickFile": "Выбрать файл",
+    "pickFileHint": "Один файл любого размера",
+    "pickFolder": "Выбрать папку",
+    "pickFolderHint": "Папка со всеми вложенными файлами",
+    "preparingTitle": "Подготовка раздачи",
+    "preparingHint": "Индексируем файлы и вычисляем контрольные суммы BLAKE3...",
+    "readyTitle": "Приглашение готово",
+    "readyDescription": "Отправьте файл .qbl или текстовую ссылку другу любым мессенджером.",
+    "inviteLinkLabel": "Ссылка-приглашение",
+    "saveInvite": "Сохранить приглашение",
+    "copyLink": "Скопировать ссылку",
+    "savedToast": "Файл приглашения сохранён",
+    "copiedToast": "Ссылка-приглашение скопирована",
+    "done": "Готово"
+  },
+  "openInviteDialog": {
+    "title": "Открыть приглашение",
+    "description": "Вставьте текстовую ссылку или выберите файл .qbl.",
+    "inputLabel": "Код приглашения или ссылка",
+    "inputPlaceholder": "qbl1... или qbl://invite/...",
+    "chooseFile": "Выбрать .qbl",
+    "inspect": "Проверить",
+    "inspecting": "Проверка приглашения...",
+    "selectAll": "Выбрать все",
+    "selectedSummary": "Выбрано {selected} из {total} · {size}",
+    "targetDirLabel": "Папка назначения",
+    "targetDirPlaceholder": "Выберите папку для сохранения",
+    "browse": "Обзор...",
+    "download": "Скачать",
+    "startedToast": "Загрузка «{name}» начата",
+    "noFilesSelected": "Выберите хотя бы один файл",
+    "dropQblHint": "Не удалось прочитать файл .qbl напрямую — выберите его кнопкой «Выбрать .qbl» или вставьте текст ссылки."
+  },
+  "rooms": {
+    "title": "Комнаты",
+    "create": "Создать комнату",
+    "join": "Присоединиться к постоянной комнате",
+    "joinShort": "Присоединиться",
+    "onlineCount": "{count} онлайн",
+    "memberLimitCount": "{online} / {limit} онлайн",
+    "limitBadge": "до {limit}",
+    "unreadBadge": "{count} непрочит.",
+    "openRoom": "Открыть комнату",
+    "copyId": "Скопировать ID",
+    "idCopied": "ID комнаты скопирован",
+    "emptyTitle": "Комнат пока нет",
+    "emptyDescription": "Создайте постоянную комнату для чата и обмена файлами с друзьями или присоединитесь по ID.",
+    "createDialog": {
+      "title": "Создать комнату",
+      "description": "Постоянная комната работает напрямую между участниками без центрального сервера.",
+      "nameLabel": "Название комнаты",
+      "namePlaceholder": "Например, Монтаж и исходники",
+      "nameHint": "От 1 до 64 символов.",
+      "nameError": "Введите название от 1 до 64 символов.",
+      "limitLabel": "Лимит участников",
+      "limitHint": "От 2 до 50 участников (по умолчанию 20).",
+      "limitError": "Укажите число от 2 до 50.",
+      "submit": "Создать",
+      "createdTitle": "Комната создана",
+      "createdDescription": "Передайте этот ID друзьям, чтобы они смогли присоединиться к комнате.",
+      "roomIdLabel": "ID комнаты",
+      "openCreated": "Открыть комнату"
+    },
+    "joinDialog": {
+      "title": "Присоединиться к постоянной комнате",
+      "description": "Введите ID комнаты, полученный от другого участника.",
+      "idLabel": "ID комнаты",
+      "idPlaceholder": "qbl-xxxxxx-xxxxxx-xxxxxx-xxxxxx",
+      "idHint": "Дефисы, пробелы и регистр не имеют значения.",
+      "idEmptyError": "Введите ID комнаты.",
+      "submit": "Присоединиться",
+      "joinedToast": "Вы присоединились к комнате «{name}»"
+    },
+    "view": {
+      "back": "К списку комнат",
+      "tabChat": "Чат",
+      "tabFiles": "Файлы",
+      "onlineTitle": "Онлайн",
+      "onlineEmpty": "Никого нет в сети",
+      "youBadge": "Вы",
+      "toggleOnline": "Участники онлайн",
+      "leave": "Покинуть комнату",
+      "leftToast": "Вы покинули комнату «{name}»",
+      "confirmLeave": {
+        "title": "Покинуть комнату?",
+        "description": "Вы выйдете из комнаты «{name}» и перестанете получать сообщения и файлы. Позже можно вернуться по ID комнаты.",
+        "confirm": "Покинуть комнату"
+      },
+      "chat": {
+        "emptyTitle": "Сообщений пока нет",
+        "emptyDescription": "Напишите первое сообщение или выложите файл во вкладке «Файлы».",
+        "loadingOlder": "Загрузка истории...",
+        "loadOlder": "Загрузить ранние сообщения",
+        "historyStart": "Начало истории комнаты",
+        "scrollToBottom": "К новым сообщениям",
+        "inputPlaceholder": "Написать сообщение...",
+        "inputHint": "Enter — отправить · Shift+Enter — новая строка",
+        "send": "Отправить",
+        "tooLong": "Максимум 4000 символов",
+        "today": "Сегодня",
+        "yesterday": "Вчера"
+      },
+      "system": {
+        "join": "{name} присоединился к комнате",
+        "leave": "{name} покинул комнату",
+        "meta": "{name} обновил комнату: «{roomName}» (до {limit} уч.)",
+        "fileShared": "{name} выложил «{fileName}» ({size})",
+        "fileRemoved": "{name} удалил файл из комнаты"
+      },
+      "files": {
+        "shareFile": "Выложить файл",
+        "shareFolder": "Выложить папку",
+        "emptyTitle": "В комнате пока нет файлов",
+        "emptyDescription": "Выложите файл или папку — участники смогут скачать их напрямую по P2P.",
+        "download": "Скачать",
+        "downloading": "Скачивается",
+        "downloadingPct": "Скачивается ({pct}%)",
+        "downloaded": "Скачан",
+        "sharedToast": "Файл «{name}» выложен в комнату",
+        "downloadStartedToast": "Загрузка «{name}» начата",
+        "removedToast": "Файл «{name}» удалён из комнаты",
+        "confirmRemove": {
+          "title": "Удалить файл из комнаты?",
+          "description": "Файл «{name}» исчезнет из списка файлов комнаты. Исходный файл на вашем диске останется нетронутым.",
+          "confirm": "Удалить"
+        }
+      }
+    }
+  },
+  "settings": {
+    "title": "Настройки",
+    "subtitle": "Параметры интерфейса, загрузок, сетевых ограничений и relay-подключения",
+    "reset": "Сбросить",
+    "savedToast": "Настройки сохранены",
+    "validationErrorToast": "Проверьте корректность введённых значений",
+    "unsavedChanges": "Есть несохранённые изменения",
+    "restartBanner": {
+      "title": "Изменения relay/DHT вступят в силу после перезапуска",
+      "description": "Перезапустите приложение, чтобы применить новые сетевые параметры.",
+      "action": "Перезапустить",
+      "restarting": "Перезапуск...",
+      "restartedToast": "Приложение перезапущено"
+    },
+    "sections": {
+      "general": "Общие",
+      "generalDesc": "Профиль, внешний вид и поведение окна",
+      "downloads": "Загрузки",
+      "downloadsDesc": "Папка сохранения и участие в раздаче роя",
+      "network": "Сеть",
+      "networkDesc": "Лимиты скорости, соединений, relay-сервер и DHT",
+      "about": "О программе",
+      "aboutDesc": "Версия приложения и идентификатор узла"
+    },
+    "general": {
+      "nicknameLabel": "Ник",
+      "nicknamePlaceholder": "Например, Alex",
+      "nicknameHint": "Виден другим участникам в передачах и комнатах (1–32 символа).",
+      "languageLabel": "Язык",
+      "themeLabel": "Тема",
+      "autostartLabel": "Автозапуск",
+      "autostartDesc": "Автоматически запускать qBitLocal при входе в систему.",
+      "startMinimizedLabel": "Запускать свёрнутым",
+      "startMinimizedDesc": "При автозапуске прятать окно в системный трей.",
+      "closeToTrayLabel": "Сворачивать в трей при закрытии",
+      "closeToTrayDesc": "Закрытие окна оставит передачи и комнаты работать в фоне.",
+      "notificationsLabel": "Уведомления",
+      "notificationsDesc": "Показывать системные уведомления о завершении загрузок и новых сообщениях."
+    },
+    "downloads": {
+      "dirLabel": "Папка загрузок",
+      "dirPlaceholder": "Выберите папку для сохранения файлов",
+      "browse": "Обзор...",
+      "keepSeedingLabel": "Продолжать раздачу после завершения",
+      "keepSeedingDesc": "После завершения загрузки помогать другим участникам роя скачивать быстрее."
+    },
+    "network": {
+      "downloadLimitLabel": "Лимит скачивания",
+      "uploadLimitLabel": "Лимит отдачи",
+      "kbpsUnit": "КБ/с",
+      "unlimitedToggle": "Без лимита",
+      "limitHint": "Включите «Без лимита» (0), чтобы убрать ограничение скорости.",
+      "maxConnectionsLabel": "Макс. соединений",
+      "maxConnectionsHint": "Общий лимит одновременных соединений (1–1000).",
+      "maxPeersPerShareLabel": "Пиров на раздачу",
+      "maxPeersPerShareHint": "Максимум активных пиров на одну раздачу (1–64).",
+      "idleDisconnectLabel": "Отключение простаивающих соединений",
+      "idleDisconnectUnit": "мин",
+      "idleDisconnectHint": "Закрывать неактивные соединения через указанное число минут (1–120).",
+      "relayUrlLabel": "Свой relay URL",
+      "relayUrlPlaceholder": "https://relay.example.com",
+      "relayUrlHint": "Пусто — использовать публичные relay-серверы n0. Вступает в силу после перезапуска.",
+      "dhtLabel": "Mainline DHT",
+      "dhtDesc": "Публичная DHT BitTorrent помогает находить комнаты без relay-сервера, но адреса видны в публичной сети.",
+      "restartNote": "После перезапуска"
+    },
+    "about": {
+      "versionLabel": "Версия",
+      "endpointIdLabel": "EndpointId",
+      "endpointIdHint": "Уникальный публичный идентификатор вашего узла в P2P-сети.",
+      "endpointIdCopied": "EndpointId скопирован"
+    },
+    "errors": {
+      "nicknameEmpty": "Введите ник (от 1 до 32 символов).",
+      "nicknameTooLong": "Ник должен быть не длиннее 32 символов.",
+      "nicknameControlChars": "Ник не может содержать управляющие символы.",
+      "downloadDirEmpty": "Укажите папку для загрузок.",
+      "rateLimitEmpty": "Укажите лимит скорости в КБ/с или включите «Без лимита».",
+      "rateLimitNotInteger": "Введите целое число.",
+      "rateLimitMustBePositive": "Укажите положительное число (от 1 КБ/с) или включите «Без лимита».",
+      "intEmpty": "Заполните это поле.",
+      "intNotInteger": "Введите целое число.",
+      "intOutOfRange": "Допустимое значение: от {min} до {max}.",
+      "relayInvalidScheme": "URL должен начинаться с http:// или https://.",
+      "relayInvalidUrl": "Введите корректный http(s) URL (например, https://relay.example.com)."
+    }
+  },
+  "onboarding": {
+    "title": "Добро пожаловать в qBitLocal",
+    "subtitle": "Быстрая настройка перед началом работы: укажите ваш ник и папку для сохранения загрузок.",
+    "nicknameLabel": "Ваш ник",
+    "nicknamePlaceholder": "Например, Alex",
+    "nicknameHint": "Отображается другим участникам в передачах и комнатах (1–32 символа).",
+    "downloadDirLabel": "Папка загрузок",
+    "downloadDirPlaceholder": "Выберите папку для загрузок",
+    "downloadDirHint": "Вы всегда сможете изменить эти параметры позже в настройках.",
+    "browse": "Обзор...",
+    "start": "Начать",
+    "starting": "Сохранение..."
+  },
+  "errors": {
+    "InvalidInvite": "Некорректное приглашение",
+    "NotFound": "Объект не найден",
+    "DiskFull": "Недостаточно свободного места на диске",
+    "RoomFull": "Комната заполнена",
+    "RoomNotFound": "Комната не найдена или никого нет онлайн",
+    "Io": "Ошибка чтения или записи файла",
+    "Network": "Ошибка сетевого соединения",
+    "Internal": "Внутренняя ошибка приложения"
+  },
+  "showcase": {
+    "badge": "UI Kit · Витрина",
+    "title": "Дизайн-система qBitLocal",
+    "subtitle": "Спокойные нейтральные поверхности, один акцентный цвет, 4-pt сетка и примитивы на CSS-токенах.",
+    "sections": {
+      "buttons": "Кнопки",
+      "badges": "Бейджи и статусы",
+      "progress": "Прогресс передач",
+      "inputs": "Поля ввода и переключатели",
+      "overlays": "Диалоги и уведомления",
+      "emptyState": "Пустое состояние",
+      "formatters": "Форматирование (format.ts)",
+      "tokens": "Палитра токенов"
+    },
+    "buttons": {
+      "primary": "Поделиться",
+      "secondary": "Открыть приглашение",
+      "ghost": "Подробнее",
+      "danger": "Остановить раздачу",
+      "loading": "Подготовка...",
+      "small": "Компактная"
+    },
+    "inputs": {
+      "nicknameLabel": "Отображаемое имя",
+      "nicknamePlaceholder": "Например, Alex",
+      "nicknameHint": "Видно участникам раздач и комнат (1–32 символа).",
+      "inviteLabel": "Код приглашения или Room ID",
+      "invitePlaceholder": "qbl-xxxxxx-xxxxxx-xxxxxx",
+      "inviteError": "Неверный формат приглашения — проверьте код.",
+      "autostartTitle": "Запускать при входе в систему",
+      "autostartDesc": "Приложение стартует свёрнутым в системный трей.",
+      "seedingTitle": "Продолжать раздачу после завершения",
+      "seedingDesc": "Помогает другим участникам роя скачивать быстрее.",
+      "dhtTitle": "Mainline DHT (опционально)",
+      "dhtDesc": "Дополнительный поиск комнат без relay."
+    },
+    "dialog": {
+      "trigger": "Открыть диалог",
+      "title": "Остановить раздачу?",
+      "description": "Новые участники не смогут подключиться, а активные загрузки будут прерваны. Исходные файлы на диске останутся нетронутыми.",
+      "roomIdLabel": "ID комнаты для проверки фокуса"
+    },
+    "toast": {
+      "info": "Инфо-тост",
+      "success": "Успех",
+      "warning": "Предупреждение",
+      "error": "Ошибка",
+      "infoMsg": "Подключение через прямой канал установлено.",
+      "successMsg": "Загрузка «Archive_4K.tar» завершена и проверена.",
+      "warningMsg": "Достигнут лимит пиров — 2 участника в очереди.",
+      "errorMsg": "Недостаточно свободного места на диске."
+    }
+  }
+}

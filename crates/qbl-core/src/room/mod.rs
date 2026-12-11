@@ -1,0 +1,1222 @@
+//! Persistent rooms (US3): create/join by ID, chat and shared files over a gossip topic,
+//! history catch-up through `qbl/room-sync/1`, online members through pkarr rendezvous.
+//!
+//! The member limit is best-effort without a central node: members answer `RoomFull` to
+//! the sync of an unknown client when the room is full, and a joining client does not
+//! subscribe to the topic after `RoomFull`.
+
+pub mod crypto;
+pub mod event;
+pub mod id;
+pub(crate) mod sync;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use iroh::{Endpoint, EndpointId, SecretKey};
+use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender};
+use n0_future::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::task::JoinHandle;
+
+use self::event::{Body, DEFAULT_MEMBERS, RoomEvent, SignedEvent, Unsigned};
+use self::id::RoomSecret;
+use crate::rendezvous::Rendezvous;
+use self::sync::{PullError, SyncBackend};
+use crate::events::{CoreEvent, EventBus, OnlinePeer};
+use crate::store::{EventKey, RoomRecord, Store};
+use crate::{CoreError, Result, now_secs};
+
+const PRESENCE_EVERY: Duration = Duration::from_secs(60);
+const PRESENCE_TTL: Duration = Duration::from_secs(150);
+const PUBLISH_EVERY: Duration = Duration::from_secs(30 * 60);
+const MAX_KNOWN_PEERS: usize = 64;
+/// Catch-up asks for events from a little before our newest one, so that events created
+/// concurrently while we were away (with smaller Lamport times) are not missed.
+const CATCH_UP_WINDOW: u64 = 200;
+const JOIN_RESOLVE_RETRIES: u32 = 2;
+const JOIN_RESOLVE_PAUSE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum RoomMsg {
+    Event(SignedEvent),
+    Presence { endpoint_id: [u8; 32], nickname: String },
+}
+
+/// ((root hash, file), author nickname).
+pub(crate) type RoomFileEntry = (([u8; 32], FileInfo), Option<String>);
+
+#[derive(Debug, Clone)]
+pub(crate) struct FileInfo {
+    pub author: EndpointId,
+    pub name: String,
+    pub size: u64,
+    pub file_count: u32,
+    pub invite: String,
+    pub wall_time: u64,
+}
+
+/// In-memory state of a joined room, rebuilt from the log at start.
+struct Live {
+    secret: RoomSecret,
+    topic: [u8; 32],
+    sender: Option<GossipSender>,
+    task: Option<JoinHandle<()>>,
+    presence: HashMap<EndpointId, (String, Instant)>,
+    lamport: u64,
+    name: String,
+    member_limit: u8,
+    created_by: Option<EndpointId>,
+    nicknames: HashMap<EndpointId, String>,
+    files: HashMap<[u8; 32], FileInfo>,
+    last_publish: Option<Instant>,
+}
+
+impl Live {
+    fn new(secret: RoomSecret, rec: &RoomRecord) -> Self {
+        Self {
+            secret,
+            topic: *secret.topic_id().as_bytes(),
+            sender: None,
+            task: None,
+            presence: HashMap::new(),
+            lamport: 0,
+            name: rec.name.clone(),
+            member_limit: rec.member_limit,
+            created_by: rec.created_by.and_then(|b| EndpointId::from_bytes(&b).ok()),
+            nicknames: HashMap::new(),
+            files: HashMap::new(),
+            last_publish: None,
+        }
+    }
+
+    fn online(&self) -> Vec<EndpointId> {
+        let now = Instant::now();
+        self.presence
+            .iter()
+            .filter(|(_, (_, seen))| now.duration_since(*seen) < PRESENCE_TTL)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Room rules that need the state; `true` = the event is accepted.
+    fn admits(&self, ev: &RoomEvent) -> bool {
+        let Ok(author) = EndpointId::from_bytes(&ev.ev.author) else {
+            return false;
+        };
+        match &ev.ev.body {
+            Body::Meta { .. } => self.created_by.is_none_or(|c| c == author),
+            Body::FileRemoved { root_hash } => {
+                self.files.get(root_hash).is_none_or(|f| f.author == author)
+            }
+            _ => true,
+        }
+    }
+
+    /// Updates the derived state with an accepted event.
+    fn apply(&mut self, ev: &RoomEvent) {
+        let Ok(author) = EndpointId::from_bytes(&ev.ev.author) else {
+            return;
+        };
+        self.lamport = self.lamport.max(ev.ev.lamport);
+        match &ev.ev.body {
+            Body::Meta { name, member_limit } => {
+                self.created_by.get_or_insert(author);
+                self.name = name.trim().to_owned();
+                self.member_limit = *member_limit;
+            }
+            Body::Join { nickname } => {
+                self.nicknames.insert(author, nickname.clone());
+            }
+            Body::FileShared {
+                root_hash,
+                name,
+                size,
+                file_count,
+                invite,
+            } => {
+                self.files.insert(
+                    *root_hash,
+                    FileInfo {
+                        author,
+                        name: name.clone(),
+                        size: *size,
+                        file_count: *file_count,
+                        invite: invite.clone(),
+                        wall_time: ev.ev.wall_time,
+                    },
+                );
+            }
+            Body::FileRemoved { root_hash } => {
+                self.files.remove(root_hash);
+            }
+            Body::Chat { .. } | Body::Leave => {}
+        }
+    }
+}
+
+/// Late-bound sync backend: the protocol handler is registered before the rooms exist.
+#[derive(Default)]
+pub(crate) struct LateBackend(pub OnceLock<Arc<dyn SyncBackend>>);
+
+impl SyncBackend for LateBackend {
+    fn room_by_topic(&self, topic: &[u8; 32]) -> Option<RoomSecret> {
+        self.0.get()?.room_by_topic(topic)
+    }
+    fn admit(&self, room: &RoomSecret, client: &EndpointId) -> bool {
+        self.0.get().is_some_and(|b| b.admit(room, client))
+    }
+    fn events_after(
+        &self,
+        room: &RoomSecret,
+        after: Option<EventKey>,
+        limit: usize,
+    ) -> Vec<(EventKey, SignedEvent)> {
+        self.0
+            .get()
+            .map(|b| b.events_after(room, after, limit))
+            .unwrap_or_default()
+    }
+}
+
+pub(crate) struct Shared {
+    me: EndpointId,
+    key: SecretKey,
+    gossip: Gossip,
+    endpoint: Endpoint,
+    db: Arc<Store>,
+    bus: EventBus,
+    rooms: Mutex<HashMap<[u8; 16], Live>>,
+    nickname: Mutex<String>,
+    rendezvous: Option<Arc<Rendezvous>>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, HashMap<[u8; 16], Live>> {
+        self.rooms.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn nickname(&self) -> String {
+        self.nickname
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl SyncBackend for Shared {
+    fn room_by_topic(&self, topic: &[u8; 32]) -> Option<RoomSecret> {
+        self.lock().values().find(|l| &l.topic == topic).map(|l| l.secret)
+    }
+
+    fn admit(&self, room: &RoomSecret, client: &EndpointId) -> bool {
+        let rooms = self.lock();
+        let Some(live) = rooms.get(&room.0) else {
+            return false;
+        };
+        let online = live.online();
+        let known = online.contains(client) || live.nicknames.contains_key(client);
+        // Online members plus us.
+        known || online.len() + 1 < live.member_limit as usize
+    }
+
+    fn events_after(
+        &self,
+        room: &RoomSecret,
+        after: Option<EventKey>,
+        limit: usize,
+    ) -> Vec<(EventKey, SignedEvent)> {
+        self.db
+            .room_events_after::<SignedEvent>(&room.0, after, limit)
+            .unwrap_or_default()
+    }
+}
+
+/// Rooms of the node.
+pub(crate) struct Rooms {
+    pub shared: Arc<Shared>,
+}
+
+/// `RoomDto` of contracts/ipc.md.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomInfo {
+    pub id: String,
+    pub id_text: String,
+    pub name: String,
+    pub member_limit: u8,
+    pub unread_count: u32,
+    pub online_count: u32,
+}
+
+/// `RoomFileDto` of contracts/ipc.md.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomFile {
+    pub root_hash: String,
+    pub name: String,
+    pub size: u64,
+    pub file_count: u32,
+    pub author: String,
+    pub author_nickname: Option<String>,
+    pub wall_time: u64,
+    pub mine: bool,
+    pub download_id: Option<String>,
+}
+
+pub fn cursor(key: &EventKey) -> String {
+    format!("{:016x}{}", key.lamport, data_encoding::HEXLOWER.encode(&key.id))
+}
+
+pub fn parse_cursor(text: &str) -> Result<EventKey> {
+    let bad = || CoreError::NotFound(format!("bad cursor {text:?}"));
+    if text.len() != 16 + 64 || !text.is_ascii() {
+        return Err(bad());
+    }
+    let (lamport_hex, id_hex) = text.as_bytes().split_at(16);
+    let lamport = std::str::from_utf8(lamport_hex)
+        .ok()
+        .and_then(|h| u64::from_str_radix(h, 16).ok())
+        .ok_or_else(bad)?;
+    let id: [u8; 32] = data_encoding::HEXLOWER
+        .decode(id_hex)
+        .map_err(|_| bad())?
+        .try_into()
+        .map_err(|_| bad())?;
+    Ok(EventKey { lamport, id })
+}
+
+fn body_json(body: &Body) -> Value {
+    let hex = |b: &[u8; 32]| data_encoding::HEXLOWER.encode(b);
+    match body {
+        Body::Chat { text } => json!({ "type": "Chat", "text": text }),
+        Body::FileShared {
+            root_hash,
+            name,
+            size,
+            file_count,
+            ..
+        } => json!({
+            "type": "FileShared", "root_hash": hex(root_hash), "name": name,
+            "size": size, "file_count": file_count,
+        }),
+        Body::FileRemoved { root_hash } => json!({ "type": "FileRemoved", "root_hash": hex(root_hash) }),
+        Body::Meta { name, member_limit } => {
+            json!({ "type": "Meta", "name": name, "member_limit": member_limit })
+        }
+        Body::Join { nickname } => json!({ "type": "Join", "nickname": nickname }),
+        Body::Leave => json!({ "type": "Leave" }),
+    }
+}
+
+impl Rooms {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        key: SecretKey,
+        gossip: Gossip,
+        endpoint: Endpoint,
+        db: Arc<Store>,
+        bus: EventBus,
+        nickname: String,
+        rendezvous: Option<Arc<Rendezvous>>,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            me: key.public(),
+            key,
+            gossip,
+            endpoint,
+            db,
+            bus,
+            rooms: Mutex::new(HashMap::new()),
+            nickname: Mutex::new(nickname),
+            rendezvous,
+        });
+        Self { shared }
+    }
+
+    pub(crate) fn set_nickname(&self, nickname: &str) {
+        *self
+            .shared
+            .nickname
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = nickname.to_owned();
+    }
+
+    fn event_dto(&self, secret: &RoomSecret, key: &EventKey, ev: &Unsigned) -> Value {
+        let author = EndpointId::from_bytes(&ev.author).ok();
+        let nickname = author.and_then(|a| {
+            if a == self.shared.me {
+                return Some(self.shared.nickname());
+            }
+            self.shared
+                .lock()
+                .get(&secret.0)
+                .and_then(|l| l.nicknames.get(&a).cloned().or_else(|| l.presence.get(&a).map(|p| p.0.clone())))
+        });
+        json!({
+            "id": cursor(key),
+            "room": secret.hex(),
+            "author": author.map(|a| a.to_string()).unwrap_or_default(),
+            "author_nickname": nickname,
+            "lamport": ev.lamport,
+            "wall_time": ev.wall_time,
+            "mine": author == Some(self.shared.me),
+            "body": body_json(&ev.body),
+        })
+    }
+
+    /// Validates, applies and stores an event; emits it to the UI when new.
+    /// Returns the cursor of the event when it was accepted (new or already known).
+    fn ingest(&self, secret: &RoomSecret, signed: &SignedEvent) -> Option<EventKey> {
+        let topic = *secret.topic_id().as_bytes();
+        let ev = signed.verify(&topic)?;
+        let key = EventKey {
+            lamport: ev.ev.lamport,
+            id: ev.id,
+        };
+        {
+            let mut rooms = self.shared.lock();
+            let live = rooms.get_mut(&secret.0)?;
+            if !live.admits(&ev) {
+                tracing::debug!("room event rejected by room rules");
+                return None;
+            }
+        }
+        let added = self.shared.db.append_room_event(&secret.0, key, signed).ok()?;
+        if added {
+            let meta_changed;
+            {
+                let mut rooms = self.shared.lock();
+                let live = rooms.get_mut(&secret.0)?;
+                live.apply(&ev);
+                meta_changed = matches!(ev.ev.body, Body::Meta { .. });
+            }
+            if meta_changed {
+                self.save_record(secret);
+            }
+            self.shared
+                .bus
+                .emit(CoreEvent::RoomEvent(self.event_dto(secret, &key, &ev.ev)));
+        }
+        Some(key)
+    }
+
+    fn save_record(&self, secret: &RoomSecret) {
+        let Some((name, limit, creator)) = self
+            .shared
+            .lock()
+            .get(&secret.0)
+            .map(|l| (l.name.clone(), l.member_limit, l.created_by))
+        else {
+            return;
+        };
+        if let Ok(Some(mut rec)) = self.shared.db.get_room(&secret.0) {
+            rec.name = name;
+            rec.member_limit = limit;
+            rec.created_by = creator.map(|c| *c.as_bytes());
+            let _ = self.shared.db.put_room(&rec);
+        }
+    }
+
+    /// Creates, signs, stores and broadcasts our own event.
+    async fn publish_event(&self, secret: &RoomSecret, body: Body) -> Result<(EventKey, Value)> {
+        let (lamport, sender) = {
+            let rooms = self.shared.lock();
+            let live = rooms
+                .get(&secret.0)
+                .ok_or_else(|| CoreError::NotFound("room".into()))?;
+            (live.lamport + 1, live.sender.clone())
+        };
+        let ev = Unsigned {
+            room: *secret.topic_id().as_bytes(),
+            author: *self.shared.me.as_bytes(),
+            lamport,
+            wall_time: now_secs(),
+            body,
+        };
+        if !ev.body.validate() {
+            return Err(CoreError::Internal("invalid room event".into()));
+        }
+        let signed = SignedEvent::create(&self.shared.key, &ev);
+        let key = self
+            .ingest(secret, &signed)
+            .ok_or_else(|| CoreError::Internal("room event rejected".into()))?;
+        if let Some(sender) = sender {
+            let msg = RoomMsg::Event(signed);
+            let _ = sender.broadcast(seal_msg(secret, &msg)).await;
+        }
+        Ok((key, self.event_dto(secret, &key, &ev)))
+    }
+
+    /// Subscribes to the topic and starts the receive loop.
+    async fn subscribe(&self, secret: RoomSecret, bootstrap: Vec<EndpointId>) -> Result<()> {
+        let me = self.shared.me;
+        let bootstrap: Vec<EndpointId> = bootstrap.into_iter().filter(|p| *p != me).collect();
+        let topic = self
+            .shared
+            .gossip
+            .subscribe(secret.topic_id(), bootstrap)
+            .await
+            .map_err(|e| CoreError::Network(format!("room topic: {e}")))?;
+        let (sender, receiver) = topic.split();
+        let this = self.clone_handle();
+        let task = tokio::spawn(async move { this.receive(secret, receiver).await });
+        let mut rooms = self.shared.lock();
+        if let Some(live) = rooms.get_mut(&secret.0) {
+            if let Some(old) = live.task.replace(task) {
+                old.abort();
+            }
+            live.sender = Some(sender);
+        } else {
+            task.abort();
+        }
+        Ok(())
+    }
+
+    async fn receive(&self, secret: RoomSecret, mut rx: GossipReceiver) {
+        while let Some(item) = rx.next().await {
+            let Ok(event) = item else { break };
+            match event {
+                Event::Received(m) => {
+                    let Some(msg) = open_msg(&secret, &m.content) else {
+                        continue;
+                    };
+                    match msg {
+                        RoomMsg::Event(signed) => {
+                            self.ingest(&secret, &signed);
+                        }
+                        RoomMsg::Presence {
+                            endpoint_id,
+                            nickname,
+                        } => {
+                            if let Ok(id) = EndpointId::from_bytes(&endpoint_id) {
+                                self.on_presence(&secret, id, nickname);
+                            }
+                        }
+                    }
+                }
+                Event::NeighborUp(peer) => {
+                    self.remember_peer(&secret, peer);
+                    self.send_presence(&secret).await;
+                    // Whoever we meet may have events we missed (and vice versa).
+                    let this = self.clone_handle();
+                    tokio::spawn(async move { this.catch_up_from(&secret, peer).await });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_presence(&self, secret: &RoomSecret, id: EndpointId, nickname: String) {
+        if id == self.shared.me {
+            return;
+        }
+        let changed = {
+            let mut rooms = self.shared.lock();
+            let Some(live) = rooms.get_mut(&secret.0) else {
+                return;
+            };
+            let nickname: String = nickname.chars().take(64).collect();
+            let prev = live.presence.insert(id, (nickname.clone(), Instant::now()));
+            prev.is_none_or(|(n, seen)| n != nickname || seen.elapsed() >= PRESENCE_TTL)
+        };
+        self.remember_peer(secret, id);
+        if changed {
+            self.emit_presence(secret);
+        }
+    }
+
+    fn emit_presence(&self, secret: &RoomSecret) {
+        let online = self.presence(secret);
+        self.shared.bus.emit(CoreEvent::RoomPresence {
+            id: secret.hex(),
+            online,
+        });
+    }
+
+    /// Online members including us.
+    pub(crate) fn presence(&self, secret: &RoomSecret) -> Vec<OnlinePeer> {
+        let mut out = vec![OnlinePeer {
+            endpoint_id: self.shared.me.to_string(),
+            nickname: self.shared.nickname(),
+        }];
+        let rooms = self.shared.lock();
+        if let Some(live) = rooms.get(&secret.0) {
+            let now = Instant::now();
+            for (id, (nick, seen)) in &live.presence {
+                if now.duration_since(*seen) < PRESENCE_TTL {
+                    out.push(OnlinePeer {
+                        endpoint_id: id.to_string(),
+                        nickname: nick.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    async fn send_presence(&self, secret: &RoomSecret) {
+        let sender = self.shared.lock().get(&secret.0).and_then(|l| l.sender.clone());
+        if let Some(sender) = sender {
+            let msg = RoomMsg::Presence {
+                endpoint_id: *self.shared.me.as_bytes(),
+                nickname: self.shared.nickname(),
+            };
+            let _ = sender.broadcast(seal_msg(secret, &msg)).await;
+        }
+    }
+
+    fn remember_peer(&self, secret: &RoomSecret, peer: EndpointId) {
+        let db = &self.shared.db;
+        let mut peers = db.get_room_peers(&secret.0).unwrap_or_default();
+        let b = *peer.as_bytes();
+        peers.retain(|p| *p != b);
+        peers.insert(0, b);
+        peers.truncate(MAX_KNOWN_PEERS);
+        let _ = db.put_room_peers(&secret.0, &peers);
+    }
+
+    fn catch_up_start(&self, secret: &RoomSecret) -> Option<EventKey> {
+        let lamport = self.shared.lock().get(&secret.0).map_or(0, |l| l.lamport);
+        (lamport > CATCH_UP_WINDOW).then(|| EventKey {
+            lamport: lamport - CATCH_UP_WINDOW,
+            id: [0; 32],
+        })
+    }
+
+    async fn catch_up_from(&self, secret: &RoomSecret, peer: EndpointId) -> std::result::Result<(), PullError> {
+        let after = self.catch_up_start(secret);
+        let events = sync::pull(&self.shared.endpoint, peer, secret, after).await?;
+        for e in &events {
+            self.ingest(secret, e);
+        }
+        Ok(())
+    }
+
+    /// Peers that may be online: rendezvous record and the local cache.
+    async fn bootstrap_candidates(&self, secret: &RoomSecret, extra: &[EndpointId]) -> Vec<EndpointId> {
+        let me = self.shared.me;
+        let mut out: Vec<EndpointId> = extra.to_vec();
+        if let Some(r) = &self.shared.rendezvous {
+            out.extend(r.resolve(&secret.spot()).await);
+        }
+        for b in self.shared.db.get_room_peers(&secret.0).unwrap_or_default() {
+            if let Ok(p) = EndpointId::from_bytes(&b) {
+                out.push(p);
+            }
+        }
+        let mut seen = Vec::new();
+        out.retain(|p| *p != me && !seen.contains(p) && {
+            seen.push(*p);
+            true
+        });
+        out
+    }
+
+    async fn publish_rendezvous(&self, secret: &RoomSecret) {
+        let Some(r) = &self.shared.rendezvous else {
+            return;
+        };
+        let mut peers = vec![self.shared.me];
+        peers.extend(
+            self.shared
+                .lock()
+                .get(&secret.0)
+                .map(|l| l.online())
+                .unwrap_or_default(),
+        );
+        r.publish(&secret.spot(), &peers).await;
+        if let Some(l) = self.shared.lock().get_mut(&secret.0) {
+            l.last_publish = Some(Instant::now());
+        }
+    }
+
+    fn clone_handle(&self) -> Rooms {
+        Rooms {
+            shared: self.shared.clone(),
+        }
+    }
+
+    fn spawn_publish(&self, secret: RoomSecret) {
+        if self.shared.rendezvous.is_none() {
+            return;
+        }
+        let this = self.clone_handle();
+        tokio::spawn(async move { this.publish_rendezvous(&secret).await });
+    }
+
+    fn load_live(&self, secret: RoomSecret, rec: &RoomRecord) {
+        let mut live = Live::new(secret, rec);
+        let topic = live.topic;
+        let mut after = None;
+        loop {
+            let page = self
+                .shared
+                .db
+                .room_events_after::<SignedEvent>(&secret.0, after, 1000)
+                .unwrap_or_default();
+            if page.is_empty() {
+                break;
+            }
+            for (key, signed) in &page {
+                if let Some(ev) = signed.verify(&topic) {
+                    live.apply(&ev);
+                }
+                after = Some(*key);
+            }
+        }
+        self.shared.lock().insert(secret.0, live);
+    }
+
+    // ---- API ---------------------------------------------------------------------------
+
+    pub(crate) async fn create(&self, name: &str, member_limit: Option<u8>) -> Result<RoomInfo> {
+        let name = name.trim().to_owned();
+        let member_limit = member_limit.unwrap_or(DEFAULT_MEMBERS);
+        let meta = Body::Meta {
+            name: name.clone(),
+            member_limit,
+        };
+        if !meta.validate() {
+            return Err(CoreError::Internal("room name 1–64 chars, limit 2–50".into()));
+        }
+        let secret = RoomSecret::random();
+        let rec = RoomRecord {
+            id: secret.0,
+            name: name.clone(),
+            member_limit,
+            created_by: Some(*self.shared.me.as_bytes()),
+            joined_at: now_secs(),
+            last_read: None,
+        };
+        self.shared.db.put_room(&rec)?;
+        self.load_live(secret, &rec);
+        self.subscribe(secret, Vec::new()).await?;
+        self.publish_event(&secret, meta).await?;
+        self.publish_event(
+            &secret,
+            Body::Join {
+                nickname: self.shared.nickname(),
+            },
+        )
+        .await?;
+        self.spawn_publish(secret);
+        self.info(&secret)
+    }
+
+    /// Joins by ID. `extra` = known addresses of members (tests, invite links later).
+    pub(crate) async fn join(&self, id_text: &str, extra: &[EndpointId]) -> Result<RoomInfo> {
+        let secret = RoomSecret::parse(id_text)?;
+        if self.shared.lock().contains_key(&secret.0) {
+            return self.info(&secret);
+        }
+        let mut candidates = self.bootstrap_candidates(&secret, extra).await;
+        // A room created a moment ago may not be in the rendezvous record yet.
+        for _ in 0..JOIN_RESOLVE_RETRIES {
+            if !candidates.is_empty() || self.shared.rendezvous.is_none() {
+                break;
+            }
+            tokio::time::sleep(JOIN_RESOLVE_PAUSE).await;
+            candidates = self.bootstrap_candidates(&secret, extra).await;
+        }
+        if candidates.is_empty() {
+            return Err(CoreError::RoomNotFound);
+        }
+        let mut full = false;
+        let mut history = None;
+        let mut reached = Vec::new();
+        for peer in &candidates {
+            match sync::pull(&self.shared.endpoint, *peer, &secret, None).await {
+                Ok(events) => {
+                    reached.push(*peer);
+                    if history.is_none() {
+                        history = Some(events);
+                    }
+                    break;
+                }
+                Err(PullError::RoomFull) => full = true,
+                Err(PullError::Failed) => {}
+            }
+        }
+        let Some(events) = history else {
+            return Err(if full { CoreError::RoomFull } else { CoreError::RoomNotFound });
+        };
+        let rec = RoomRecord {
+            id: secret.0,
+            name: "…".into(),
+            member_limit: DEFAULT_MEMBERS,
+            created_by: None,
+            joined_at: now_secs(),
+            last_read: None,
+        };
+        self.shared.db.put_room(&rec)?;
+        self.load_live(secret, &rec);
+        match self.finish_join(secret, &events, &reached, &candidates).await {
+            Ok(info) => Ok(info),
+            Err(e) => {
+                // Do not leave a half-joined room behind.
+                let live = self.shared.lock().remove(&secret.0);
+                if let Some(t) = live.and_then(|mut l| l.task.take()) {
+                    t.abort();
+                }
+                let _ = self.shared.db.delete_room(&secret.0);
+                Err(e)
+            }
+        }
+    }
+
+    async fn finish_join(
+        &self,
+        secret: RoomSecret,
+        events: &[SignedEvent],
+        reached: &[EndpointId],
+        candidates: &[EndpointId],
+    ) -> Result<RoomInfo> {
+        for e in events {
+            self.ingest(&secret, e);
+        }
+        self.save_record(&secret);
+        for p in reached {
+            self.remember_peer(&secret, *p);
+        }
+        let mut bootstrap = reached.to_vec();
+        bootstrap.extend(candidates.iter().copied().filter(|p| !reached.contains(p)).take(4));
+        self.subscribe(secret, bootstrap).await?;
+        self.publish_event(
+            &secret,
+            Body::Join {
+                nickname: self.shared.nickname(),
+            },
+        )
+        .await?;
+        self.send_presence(&secret).await;
+        // Mark the history as read: it is not "new" for someone who just joined.
+        self.mark_read(&secret)?;
+        self.spawn_publish(secret);
+        self.info(&secret)
+    }
+
+    /// Re-joins the rooms of the database at start; the network part runs in background.
+    pub(crate) async fn restore(&self) -> Result<()> {
+        for rec in self.shared.db.list_rooms()? {
+            let secret = RoomSecret(rec.id);
+            self.load_live(secret, &rec);
+            let this = self.clone_handle();
+            tokio::spawn(async move {
+                let bootstrap = this.bootstrap_candidates(&secret, &[]).await;
+                if let Err(e) = this.subscribe(secret, bootstrap.clone()).await {
+                    tracing::warn!("room restore: {e}");
+                    return;
+                }
+                for peer in bootstrap.into_iter().take(4) {
+                    if this.catch_up_from(&secret, peer).await.is_ok() {
+                        break;
+                    }
+                }
+                this.send_presence(&secret).await;
+                this.publish_rendezvous(&secret).await;
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn leave(&self, secret: &RoomSecret) -> Result<()> {
+        if self.shared.lock().contains_key(&secret.0) {
+            let _ = self.publish_event(secret, Body::Leave).await;
+        }
+        let live = self.shared.lock().remove(&secret.0);
+        if let Some(mut l) = live
+            && let Some(t) = l.task.take() {
+                t.abort();
+            }
+        self.shared.db.delete_room(&secret.0)?;
+        Ok(())
+    }
+
+    pub(crate) fn info(&self, secret: &RoomSecret) -> Result<RoomInfo> {
+        let rec = self
+            .shared
+            .db
+            .get_room(&secret.0)?
+            .ok_or_else(|| CoreError::NotFound("room".into()))?;
+        let me = self.shared.me;
+        let unread = self
+            .shared
+            .db
+            .room_events_after::<SignedEvent>(&secret.0, rec.last_read, 10_000)?
+            .into_iter()
+            .filter(|(_, s)| {
+                postcard::from_bytes::<Unsigned>(&s.payload)
+                    .map(|u| u.author != *me.as_bytes())
+                    .unwrap_or(false)
+            })
+            .count();
+        let (name, limit, online) = self
+            .shared
+            .lock()
+            .get(&secret.0)
+            .map(|l| (l.name.clone(), l.member_limit, l.online().len()))
+            .unwrap_or((rec.name.clone(), rec.member_limit, 0));
+        Ok(RoomInfo {
+            id: secret.hex(),
+            id_text: secret.display(),
+            name,
+            member_limit: limit,
+            unread_count: u32::try_from(unread).unwrap_or(u32::MAX),
+            online_count: u32::try_from(online + 1).unwrap_or(u32::MAX),
+        })
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<RoomInfo>> {
+        let mut out = Vec::new();
+        let mut recs = self.shared.db.list_rooms()?;
+        recs.sort_by_key(|r| std::cmp::Reverse(r.joined_at));
+        for rec in recs {
+            out.push(self.info(&RoomSecret(rec.id))?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn messages(&self, secret: &RoomSecret, before: Option<&str>, limit: usize) -> Result<Vec<Value>> {
+        let before = before.map(parse_cursor).transpose()?;
+        let topic = *secret.topic_id().as_bytes();
+        let page = self
+            .shared
+            .db
+            .room_events_before::<SignedEvent>(&secret.0, before, limit.clamp(1, 500))?;
+        Ok(page
+            .into_iter()
+            .filter_map(|(key, signed)| {
+                let ev = signed.verify(&topic)?;
+                Some(self.event_dto(secret, &key, &ev.ev))
+            })
+            .collect())
+    }
+
+    pub(crate) fn mark_read(&self, secret: &RoomSecret) -> Result<()> {
+        let last = self
+            .shared
+            .db
+            .room_events_before::<SignedEvent>(&secret.0, None, 1)?
+            .into_iter()
+            .next()
+            .map(|(k, _)| k);
+        if let Some(mut rec) = self.shared.db.get_room(&secret.0)? {
+            rec.last_read = last;
+            self.shared.db.put_room(&rec)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn send(&self, secret: &RoomSecret, text: &str) -> Result<Value> {
+        let text = text.trim_end().to_owned();
+        Ok(self.publish_event(secret, Body::Chat { text }).await?.1)
+    }
+
+    pub(crate) async fn share_file(
+        &self,
+        secret: &RoomSecret,
+        root_hash: [u8; 32],
+        name: String,
+        size: u64,
+        file_count: u32,
+        invite: String,
+    ) -> Result<Value> {
+        let body = Body::FileShared {
+            root_hash,
+            name,
+            size,
+            file_count,
+            invite,
+        };
+        Ok(self.publish_event(secret, body).await?.1)
+    }
+
+    pub(crate) async fn remove_file(&self, secret: &RoomSecret, root_hash: [u8; 32]) -> Result<Value> {
+        let mine = self
+            .shared
+            .lock()
+            .get(&secret.0)
+            .and_then(|l| l.files.get(&root_hash).map(|f| f.author == self.shared.me))
+            .unwrap_or(false);
+        if !mine {
+            return Err(CoreError::Internal("only the author can remove a file".into()));
+        }
+        Ok(self.publish_event(secret, Body::FileRemoved { root_hash }).await?.1)
+    }
+
+    pub(crate) fn file(&self, secret: &RoomSecret, root_hash: &[u8; 32]) -> Option<FileInfo> {
+        self.shared.lock().get(&secret.0)?.files.get(root_hash).cloned()
+    }
+
+    pub(crate) fn online_peers(&self, secret: &RoomSecret) -> Vec<EndpointId> {
+        self.shared
+            .lock()
+            .get(&secret.0)
+            .map(|l| l.online())
+            .unwrap_or_default()
+    }
+
+    /// Files of the room with the author nickname, newest first.
+    pub(crate) fn files(&self, secret: &RoomSecret) -> Vec<RoomFileEntry> {
+        let rooms = self.shared.lock();
+        let Some(live) = rooms.get(&secret.0) else {
+            return Vec::new();
+        };
+        let mut list: Vec<_> = live
+            .files
+            .iter()
+            .map(|(h, f)| ((*h, f.clone()), live.nicknames.get(&f.author).cloned()))
+            .collect();
+        list.sort_by_key(|((_, f), _)| std::cmp::Reverse(f.wall_time));
+        list
+    }
+
+    pub(crate) fn me(&self) -> EndpointId {
+        self.shared.me
+    }
+
+    /// Every second: presence broadcasts, expiry and rendezvous refresh.
+    pub(crate) async fn tick(&self, n: u32) {
+        let secrets: Vec<RoomSecret> = self.shared.lock().values().map(|l| l.secret).collect();
+        for secret in secrets {
+            if n.is_multiple_of(PRESENCE_EVERY.as_secs() as u32) {
+                self.send_presence(&secret).await;
+            }
+            let (expired, publish) = {
+                let mut rooms = self.shared.lock();
+                let Some(live) = rooms.get_mut(&secret.0) else {
+                    continue;
+                };
+                let before = live.presence.len();
+                live.presence
+                    .retain(|_, (_, seen)| seen.elapsed() < PRESENCE_TTL);
+                let publish = live.last_publish.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY);
+                (live.presence.len() != before, publish)
+            };
+            if expired {
+                self.emit_presence(&secret);
+            }
+            if publish {
+                if let Some(l) = self.shared.lock().get_mut(&secret.0) {
+                    l.last_publish = Some(Instant::now());
+                }
+                self.spawn_publish(secret);
+            }
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let lives: Vec<Live> = self.shared.lock().drain().map(|(_, l)| l).collect();
+        for mut l in lives {
+            if let Some(t) = l.task.take() {
+                t.abort();
+            }
+        }
+    }
+}
+
+impl crate::Node {
+    fn room_secret(id: &str) -> Result<RoomSecret> {
+        RoomSecret::from_hex(id).map_err(|_| CoreError::RoomNotFound)
+    }
+
+    fn joined(&self, id: &str) -> Result<RoomSecret> {
+        let secret = Self::room_secret(id)?;
+        if self.inner.rooms.shared.lock().contains_key(&secret.0) {
+            Ok(secret)
+        } else {
+            Err(CoreError::RoomNotFound)
+        }
+    }
+
+    pub async fn room_create(&self, name: &str, member_limit: Option<u8>) -> Result<RoomInfo> {
+        self.inner.rooms.create(name, member_limit).await
+    }
+
+    pub async fn room_join(&self, id_text: &str) -> Result<RoomInfo> {
+        self.inner.rooms.join(id_text, &[]).await
+    }
+
+    /// Test hook: joins with known member addresses instead of the rendezvous.
+    #[doc(hidden)]
+    pub async fn room_join_via(&self, id_text: &str, members: &[iroh::EndpointAddr]) -> Result<RoomInfo> {
+        for m in members {
+            self.inner.lookup.add_endpoint_info(m.clone());
+        }
+        let ids: Vec<EndpointId> = members.iter().map(|m| m.id).collect();
+        self.inner.rooms.join(id_text, &ids).await
+    }
+
+    pub fn room_list(&self) -> Result<Vec<RoomInfo>> {
+        self.inner.rooms.list()
+    }
+
+    pub async fn room_leave(&self, id: &str) -> Result<()> {
+        let secret = Self::room_secret(id)?;
+        self.inner.rooms.leave(&secret).await
+    }
+
+    pub fn room_messages(&self, id: &str, before: Option<&str>, limit: usize) -> Result<Vec<Value>> {
+        let secret = self.joined(id)?;
+        self.inner.rooms.messages(&secret, before, limit)
+    }
+
+    pub async fn room_send(&self, id: &str, text: &str) -> Result<Value> {
+        let secret = self.joined(id)?;
+        self.inner.rooms.send(&secret, text).await
+    }
+
+    /// Creates a share (or reuses the existing one) and announces it in the room.
+    pub async fn room_share_file(&self, id: &str, path: impl AsRef<std::path::Path>) -> Result<Value> {
+        let secret = self.joined(id)?;
+        let share = self.create_share(path).await?;
+        let invite = self.share_invite_text(&crate::id_to_hex(&share.id)).await?;
+        self.inner
+            .rooms
+            .share_file(&secret, share.id, share.name, share.total_size, share.file_count, invite)
+            .await
+    }
+
+    /// Starts the download of a room file. Online members are added as swarm bootstrap,
+    /// so the file comes from whoever of them has it even if the author is offline.
+    pub async fn room_download_file(
+        &self,
+        id: &str,
+        root_hash: &str,
+        target_dir: Option<std::path::PathBuf>,
+    ) -> Result<crate::store::DownloadRecord> {
+        let secret = self.joined(id)?;
+        let root = crate::id_from_hex(root_hash)?;
+        let file = self
+            .inner
+            .rooms
+            .file(&secret, &root)
+            .ok_or_else(|| CoreError::NotFound("room file".into()))?;
+        let invite = crate::invite::InviteV1::decode(&file.invite)?;
+        let mut bootstrap: Vec<EndpointId> = invite.providers.iter().map(|p| p.id).collect();
+        bootstrap.extend(self.inner.rooms.online_peers(&secret));
+        self.inner.swarm.join(root, file.author, bootstrap).await;
+        self.start_download(&file.invite, target_dir, None).await
+    }
+
+    pub async fn room_remove_file(&self, id: &str, root_hash: &str) -> Result<Value> {
+        let secret = self.joined(id)?;
+        let root = crate::id_from_hex(root_hash)?;
+        self.inner.rooms.remove_file(&secret, root).await
+    }
+
+    pub async fn room_files(&self, id: &str) -> Result<Vec<RoomFile>> {
+        let secret = self.joined(id)?;
+        let me = self.inner.rooms.me();
+        let mut out = Vec::new();
+        for ((root, f), nick) in self.inner.rooms.files(&secret) {
+            let has_download = self.inner.db(move |db| db.get_download(&root)).await?.is_some();
+            out.push(RoomFile {
+                root_hash: crate::id_to_hex(&root),
+                name: f.name,
+                size: f.size,
+                file_count: f.file_count,
+                author: f.author.to_string(),
+                author_nickname: if f.author == me { Some(self.inner.nickname()) } else { nick },
+                wall_time: f.wall_time,
+                mine: f.author == me,
+                download_id: has_download.then(|| crate::id_to_hex(&root)),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn room_presence(&self, id: &str) -> Result<Vec<OnlinePeer>> {
+        let secret = self.joined(id)?;
+        Ok(self.inner.rooms.presence(&secret))
+    }
+
+    pub fn room_mark_read(&self, id: &str) -> Result<()> {
+        let secret = self.joined(id)?;
+        self.inner.rooms.mark_read(&secret)
+    }
+}
+
+fn seal_msg(secret: &RoomSecret, msg: &RoomMsg) -> Bytes {
+    let plain = postcard::to_stdvec(msg).unwrap_or_default();
+    Bytes::from(crypto::seal(&secret.room_key(), &plain))
+}
+
+fn open_msg(secret: &RoomSecret, data: &[u8]) -> Option<RoomMsg> {
+    let plain = crypto::open(&secret.room_key(), data)?;
+    postcard::from_bytes(&plain).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_roundtrip() {
+        let key = EventKey {
+            lamport: 42,
+            id: [7; 32],
+        };
+        assert_eq!(parse_cursor(&cursor(&key)).unwrap(), key);
+        assert!(parse_cursor("nope").is_err());
+    }
+
+    #[test]
+    fn room_rules() {
+        let creator = SecretKey::from_bytes(&[1; 32]);
+        let other = SecretKey::from_bytes(&[2; 32]);
+        let secret = RoomSecret([3; 16]);
+        let rec = RoomRecord {
+            id: secret.0,
+            name: "r".into(),
+            member_limit: 20,
+            created_by: None,
+            joined_at: 0,
+            last_read: None,
+        };
+        let mut live = Live::new(secret, &rec);
+        let topic = live.topic;
+        let mk = |k: &SecretKey, lamport: u64, body: Body| {
+            SignedEvent::create(
+                k,
+                &Unsigned {
+                    room: topic,
+                    author: *k.public().as_bytes(),
+                    lamport,
+                    wall_time: lamport,
+                    body,
+                },
+            )
+            .verify(&topic)
+            .unwrap()
+        };
+        let meta = mk(&creator, 1, Body::Meta { name: "Room".into(), member_limit: 5 });
+        assert!(live.admits(&meta));
+        live.apply(&meta);
+        assert_eq!(live.created_by, Some(creator.public()));
+        let hijack = mk(&other, 2, Body::Meta { name: "Mine".into(), member_limit: 50 });
+        assert!(!live.admits(&hijack), "only the creator changes Meta");
+
+        let file = mk(
+            &creator,
+            3,
+            Body::FileShared {
+                root_hash: [9; 32],
+                name: "f".into(),
+                size: 1,
+                file_count: 1,
+                invite: "qbl1x".into(),
+            },
+        );
+        live.apply(&file);
+        let foreign_remove = mk(&other, 4, Body::FileRemoved { root_hash: [9; 32] });
+        assert!(!live.admits(&foreign_remove));
+        let own_remove = mk(&creator, 5, Body::FileRemoved { root_hash: [9; 32] });
+        assert!(live.admits(&own_remove));
+        live.apply(&own_remove);
+        assert!(live.files.is_empty());
+        assert_eq!(live.lamport, 5);
+    }
+}

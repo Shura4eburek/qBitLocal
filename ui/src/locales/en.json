@@ -1,0 +1,451 @@
+{
+  "app": {
+    "name": "qBitLocal",
+    "tagline": "Direct P2P file sharing and persistent rooms"
+  },
+  "common": {
+    "cancel": "Cancel",
+    "confirm": "Confirm",
+    "save": "Save",
+    "close": "Close",
+    "copy": "Copy",
+    "copied": "Copied",
+    "delete": "Delete",
+    "pause": "Pause",
+    "resume": "Resume",
+    "stop": "Stop",
+    "openFolder": "Open folder",
+    "retry": "Retry",
+    "loading": "Loading...",
+    "search": "Search",
+    "unlimited": "Unlimited",
+    "back": "Back"
+  },
+  "nav": {
+    "transfers": "Transfers",
+    "rooms": "Rooms",
+    "settings": "Settings",
+    "showcase": "UI Kit"
+  },
+  "theme": {
+    "label": "Theme",
+    "light": "Light",
+    "dark": "Dark",
+    "system": "System"
+  },
+  "language": {
+    "label": "Language",
+    "ru": "Русский",
+    "en": "English"
+  },
+  "network": {
+    "online": "Online",
+    "offline": "Offline",
+    "direct": "Direct",
+    "relay": "Relay",
+    "mixed": "Mixed",
+    "queued": "Queued",
+    "relayCustom": "Custom relay",
+    "relayPublic": "Public relay",
+    "directAddrs": "{count} direct addrs",
+    "connecting": "Connecting..."
+  },
+  "transfers": {
+    "title": "Transfers",
+    "share": "Share",
+    "openInvite": "Open invite",
+    "emptyTitle": "No transfers yet",
+    "emptyDescription": "Drop a file or a .qbl invite into the window to start sharing.",
+    "filteredEmptyTitle": "Nothing here",
+    "filteredEmptyDescription": "No transfers match the selected filter yet.",
+    "peersCount": "{count} peers",
+    "filesCount": "{count} files",
+    "eta": "{eta} left",
+    "uploaded": "Uploaded {size}",
+    "queuedPosition": "Queued (position {pos})",
+    "openDetails": "Open details",
+    "filterAll": "All",
+    "filterShares": "Shares",
+    "filterDownloads": "Downloads",
+    "kindShare": "Share",
+    "kindDownload": "Download",
+    "copyInvite": "Copy invite",
+    "inviteCopied": "Invite link copied",
+    "folderOpened": "Folder opened",
+    "dropTitle": "Drop to start",
+    "dropHint": "File or folder — start sharing · .qbl file — open invite",
+    "states": {
+      "Preparing": "Preparing...",
+      "Active": "Seeding",
+      "Paused": "Paused",
+      "Stopped": "Stopped",
+      "Queued": "Queued",
+      "Connecting": "Connecting...",
+      "Downloading": "Downloading",
+      "WaitingForPeers": "Sender offline, waiting",
+      "Verifying": "Verifying...",
+      "Exporting": "Exporting files...",
+      "Completed": "Completed",
+      "Error": "Error"
+    },
+    "confirmStop": {
+      "title": "Stop sharing?",
+      "description": "Sharing “{name}” will be stopped. Recipients will stop seeding it to each other, while their files will remain intact.",
+      "confirm": "Stop sharing"
+    },
+    "confirmRemove": {
+      "title": "Remove download?",
+      "description": "Download “{name}” will be removed from the transfer list.",
+      "deleteFiles": "Also delete downloaded files from disk",
+      "confirm": "Remove"
+    }
+  },
+  "shareDetail": {
+    "back": "Back to transfers",
+    "tabPeers": "Peers",
+    "recipientsTitle": "Recipients",
+    "sourcesTitle": "Sources",
+    "recipientsHint": "Connected recipients and peers waiting for a slot in queue",
+    "sourcesHint": "Original sender and swarm seeders supplying this download",
+    "stopShare": "Stop sharing",
+    "stoppedToast": "Share stopped",
+    "connNone": "None",
+    "stats": {
+      "size": "Size",
+      "files": "Files",
+      "progress": "Progress",
+      "uploaded": "Uploaded",
+      "downSpeed": "Down ↓",
+      "upSpeed": "Up ↑",
+      "eta": "ETA",
+      "targetDir": "Save folder"
+    },
+    "table": {
+      "peer": "Peer",
+      "connection": "Connection",
+      "rtt": "RTT",
+      "downRate": "Down ↓",
+      "upRate": "Up ↑",
+      "progress": "Progress",
+      "status": "Status"
+    },
+    "peerStates": {
+      "Active": "Active",
+      "Queued": "Queued",
+      "Idle": "Idle"
+    },
+    "summary": {
+      "active": "{count} active",
+      "queued": "{count} queued",
+      "idle": "{count} idle"
+    },
+    "empty": {
+      "shareTitle": "No recipients yet",
+      "shareDescription": "Share the invite link — connected recipients will appear in this table.",
+      "sharePausedDescription": "This share is paused. Resume it so recipients can connect again.",
+      "downloadTitle": "No sources yet",
+      "downloadDescription": "Once the sender or swarm seeders connect, they will appear here.",
+      "downloadCompletedDescription": "Download is complete — active connections to sources are closed."
+    },
+    "confirmStop": {
+      "title": "Stop sharing?",
+      "description": "Sharing “{name}” will be stopped. Recipients will stop seeding it to each other, while their files will remain intact.",
+      "confirm": "Stop sharing"
+    }
+  },
+  "shareDialog": {
+    "title": "Share files",
+    "description": "Choose a file or folder to share directly via P2P.",
+    "pickFile": "Choose file",
+    "pickFileHint": "Single file of any size",
+    "pickFolder": "Choose folder",
+    "pickFolderHint": "Folder with all nested files",
+    "preparingTitle": "Preparing share",
+    "preparingHint": "Indexing files and computing BLAKE3 checksums...",
+    "readyTitle": "Invite is ready",
+    "readyDescription": "Send the .qbl file or text link to a friend via any messenger.",
+    "inviteLinkLabel": "Invite link",
+    "saveInvite": "Save invite",
+    "copyLink": "Copy link",
+    "savedToast": "Invite file saved",
+    "copiedToast": "Invite link copied",
+    "done": "Done"
+  },
+  "openInviteDialog": {
+    "title": "Open invite",
+    "description": "Paste an invite link or choose a .qbl file.",
+    "inputLabel": "Invite code or link",
+    "inputPlaceholder": "qbl1... or qbl://invite/...",
+    "chooseFile": "Choose .qbl",
+    "inspect": "Inspect",
+    "inspecting": "Inspecting invite...",
+    "selectAll": "Select all",
+    "selectedSummary": "Selected {selected} of {total} · {size}",
+    "targetDirLabel": "Destination folder",
+    "targetDirPlaceholder": "Choose destination folder",
+    "browse": "Browse...",
+    "download": "Download",
+    "startedToast": "Download “{name}” started",
+    "noFilesSelected": "Select at least one file",
+    "dropQblHint": "Could not read the .qbl file directly — choose it with “Choose .qbl” or paste the invite link."
+  },
+  "rooms": {
+    "title": "Rooms",
+    "create": "Create room",
+    "join": "Join persistent room",
+    "joinShort": "Join room",
+    "onlineCount": "{count} online",
+    "memberLimitCount": "{online} / {limit} online",
+    "limitBadge": "up to {limit}",
+    "unreadBadge": "{count} unread",
+    "openRoom": "Open room",
+    "copyId": "Copy ID",
+    "idCopied": "Room ID copied",
+    "emptyTitle": "No rooms yet",
+    "emptyDescription": "Create a persistent room to chat and share files with friends, or join an existing one by ID.",
+    "createDialog": {
+      "title": "Create room",
+      "description": "A persistent room works directly between members with no central server.",
+      "nameLabel": "Room name",
+      "namePlaceholder": "e.g. Studio Footage",
+      "nameHint": "1 to 64 characters.",
+      "nameError": "Enter a name between 1 and 64 characters.",
+      "limitLabel": "Member limit",
+      "limitHint": "2 to 50 members (default 20).",
+      "limitError": "Enter a number between 2 and 50.",
+      "submit": "Create",
+      "createdTitle": "Room created",
+      "createdDescription": "Share this ID with friends so they can join the room.",
+      "roomIdLabel": "Room ID",
+      "openCreated": "Open room"
+    },
+    "joinDialog": {
+      "title": "Join persistent room",
+      "description": "Enter the room ID shared by another member.",
+      "idLabel": "Room ID",
+      "idPlaceholder": "qbl-xxxxxx-xxxxxx-xxxxxx-xxxxxx",
+      "idHint": "Hyphens, spaces, and letter case are ignored.",
+      "idEmptyError": "Enter a room ID.",
+      "submit": "Join",
+      "joinedToast": "Joined room “{name}”"
+    },
+    "view": {
+      "back": "Back to rooms",
+      "tabChat": "Chat",
+      "tabFiles": "Files",
+      "onlineTitle": "Online",
+      "onlineEmpty": "Nobody online",
+      "youBadge": "You",
+      "toggleOnline": "Online members",
+      "leave": "Leave room",
+      "leftToast": "Left room “{name}”",
+      "confirmLeave": {
+        "title": "Leave room?",
+        "description": "You will leave “{name}” and stop receiving messages and files. You can rejoin later using the room ID.",
+        "confirm": "Leave room"
+      },
+      "chat": {
+        "emptyTitle": "No messages yet",
+        "emptyDescription": "Send the first message or share a file in the Files tab.",
+        "loadingOlder": "Loading older messages...",
+        "loadOlder": "Load older messages",
+        "historyStart": "Beginning of room history",
+        "scrollToBottom": "Jump to latest",
+        "inputPlaceholder": "Write a message...",
+        "inputHint": "Enter to send · Shift+Enter for new line",
+        "send": "Send",
+        "tooLong": "Maximum 4000 characters",
+        "today": "Today",
+        "yesterday": "Yesterday"
+      },
+      "system": {
+        "join": "{name} joined the room",
+        "leave": "{name} left the room",
+        "meta": "{name} updated room: “{roomName}” (up to {limit} members)",
+        "fileShared": "{name} shared “{fileName}” ({size})",
+        "fileRemoved": "{name} removed a file from the room"
+      },
+      "files": {
+        "shareFile": "Share file",
+        "shareFolder": "Share folder",
+        "emptyTitle": "No files in this room yet",
+        "emptyDescription": "Share a file or folder so members can download it directly via P2P.",
+        "download": "Download",
+        "downloading": "Downloading",
+        "downloadingPct": "Downloading ({pct}%)",
+        "downloaded": "Downloaded",
+        "sharedToast": "Shared “{name}” to room",
+        "downloadStartedToast": "Download “{name}” started",
+        "removedToast": "Removed “{name}” from room",
+        "confirmRemove": {
+          "title": "Remove file from room?",
+          "description": "“{name}” will be removed from the room's file list. The original file on your disk will remain untouched.",
+          "confirm": "Remove"
+        }
+      }
+    }
+  },
+  "settings": {
+    "title": "Settings",
+    "subtitle": "Interface, downloads, network limits, and relay configuration",
+    "reset": "Reset",
+    "savedToast": "Settings saved",
+    "validationErrorToast": "Please check the highlighted fields",
+    "unsavedChanges": "Unsaved changes",
+    "restartBanner": {
+      "title": "Relay/DHT changes will take effect after a restart",
+      "description": "Restart the application to apply the updated network settings.",
+      "action": "Restart",
+      "restarting": "Restarting...",
+      "restartedToast": "Application restarted"
+    },
+    "sections": {
+      "general": "General",
+      "generalDesc": "Profile, appearance, and window behavior",
+      "downloads": "Downloads",
+      "downloadsDesc": "Destination folder and swarm seeding",
+      "network": "Network",
+      "networkDesc": "Speed and connection limits, relay server, and DHT",
+      "about": "About",
+      "aboutDesc": "Application version and node identifier"
+    },
+    "general": {
+      "nicknameLabel": "Nickname",
+      "nicknamePlaceholder": "e.g. Alex",
+      "nicknameHint": "Visible to other peers in transfers and rooms (1–32 characters).",
+      "languageLabel": "Language",
+      "themeLabel": "Theme",
+      "autostartLabel": "Autostart",
+      "autostartDesc": "Automatically launch qBitLocal when you sign in.",
+      "startMinimizedLabel": "Start minimized",
+      "startMinimizedDesc": "Hide the window in the system tray on autostart.",
+      "closeToTrayLabel": "Minimize to tray on close",
+      "closeToTrayDesc": "Closing the window keeps transfers and rooms running in the background.",
+      "notificationsLabel": "Notifications",
+      "notificationsDesc": "Show system notifications for completed downloads and new messages."
+    },
+    "downloads": {
+      "dirLabel": "Download folder",
+      "dirPlaceholder": "Choose a folder to save downloaded files",
+      "browse": "Browse...",
+      "keepSeedingLabel": "Keep seeding after completion",
+      "keepSeedingDesc": "Help other peers in the swarm download faster after your download finishes."
+    },
+    "network": {
+      "downloadLimitLabel": "Download limit",
+      "uploadLimitLabel": "Upload limit",
+      "kbpsUnit": "KB/s",
+      "unlimitedToggle": "Unlimited",
+      "limitHint": "Enable Unlimited (0) to disable the speed cap.",
+      "maxConnectionsLabel": "Max connections",
+      "maxConnectionsHint": "Total concurrent connections limit (1–1000).",
+      "maxPeersPerShareLabel": "Peers per share",
+      "maxPeersPerShareHint": "Maximum active peers per share (1–64).",
+      "idleDisconnectLabel": "Idle disconnect timeout",
+      "idleDisconnectUnit": "min",
+      "idleDisconnectHint": "Close inactive connections after the specified number of minutes (1–120).",
+      "relayUrlLabel": "Custom relay URL",
+      "relayUrlPlaceholder": "https://relay.example.com",
+      "relayUrlHint": "Leave empty to use public n0 relay servers. Takes effect after restart.",
+      "dhtLabel": "Mainline DHT",
+      "dhtDesc": "Public BitTorrent DHT helps discover rooms without a relay server, but your addresses are visible on the public network.",
+      "restartNote": "Requires restart"
+    },
+    "about": {
+      "versionLabel": "Version",
+      "endpointIdLabel": "EndpointId",
+      "endpointIdHint": "Unique public identifier of your node in the P2P network.",
+      "endpointIdCopied": "EndpointId copied"
+    },
+    "errors": {
+      "nicknameEmpty": "Enter a nickname (1 to 32 characters).",
+      "nicknameTooLong": "Nickname must be at most 32 characters.",
+      "nicknameControlChars": "Nickname cannot contain control characters.",
+      "downloadDirEmpty": "Specify a download folder.",
+      "rateLimitEmpty": "Enter a speed limit in KB/s or enable Unlimited.",
+      "rateLimitNotInteger": "Enter a whole number.",
+      "rateLimitMustBePositive": "Enter a positive number (at least 1 KB/s) or enable Unlimited.",
+      "intEmpty": "This field is required.",
+      "intNotInteger": "Enter a whole number.",
+      "intOutOfRange": "Allowed range: {min} to {max}.",
+      "relayInvalidScheme": "URL must start with http:// or https://.",
+      "relayInvalidUrl": "Enter a valid http(s) URL (e.g. https://relay.example.com)."
+    }
+  },
+  "onboarding": {
+    "title": "Welcome to qBitLocal",
+    "subtitle": "Quick setup before you begin: choose your nickname and the folder for downloaded files.",
+    "nicknameLabel": "Your nickname",
+    "nicknamePlaceholder": "e.g. Alex",
+    "nicknameHint": "Visible to other peers in transfers and rooms (1–32 characters).",
+    "downloadDirLabel": "Download folder",
+    "downloadDirPlaceholder": "Choose a download folder",
+    "downloadDirHint": "You can change these settings anytime later.",
+    "browse": "Browse...",
+    "start": "Get started",
+    "starting": "Saving..."
+  },
+  "errors": {
+    "InvalidInvite": "Invalid invite code or file",
+    "NotFound": "Item not found",
+    "DiskFull": "Not enough free disk space",
+    "RoomFull": "Room is full",
+    "RoomNotFound": "Room not found or no members online",
+    "Io": "File read or write error",
+    "Network": "Network connection error",
+    "Internal": "Internal application error"
+  },
+  "showcase": {
+    "badge": "UI Kit · Showcase",
+    "title": "qBitLocal Design System",
+    "subtitle": "Calm neutral surfaces, a single accent color, 4-pt spacing scale, and token-driven primitives.",
+    "sections": {
+      "buttons": "Buttons",
+      "badges": "Badges & Status",
+      "progress": "Transfer Progress",
+      "inputs": "Inputs & Toggles",
+      "overlays": "Dialogs & Toasts",
+      "emptyState": "Empty State",
+      "formatters": "Formatters (format.ts)",
+      "tokens": "Color Tokens"
+    },
+    "buttons": {
+      "primary": "Share files",
+      "secondary": "Open invite",
+      "ghost": "Details",
+      "danger": "Stop sharing",
+      "loading": "Preparing...",
+      "small": "Compact"
+    },
+    "inputs": {
+      "nicknameLabel": "Display name",
+      "nicknamePlaceholder": "e.g. Alex",
+      "nicknameHint": "Visible to peers in transfers and rooms (1–32 characters).",
+      "inviteLabel": "Invite code or Room ID",
+      "invitePlaceholder": "qbl-xxxxxx-xxxxxx-xxxxxx",
+      "inviteError": "Invalid invite format — please check the code.",
+      "autostartTitle": "Launch on system login",
+      "autostartDesc": "Starts minimized in the system tray.",
+      "seedingTitle": "Keep seeding after completion",
+      "seedingDesc": "Helps other peers in the swarm download faster.",
+      "dhtTitle": "Mainline DHT (optional)",
+      "dhtDesc": "Additional room discovery without relay."
+    },
+    "dialog": {
+      "trigger": "Open dialog",
+      "title": "Stop sharing?",
+      "description": "New peers will no longer be able to connect and active downloads will be interrupted. Original files on disk remain untouched.",
+      "roomIdLabel": "Room ID to test focus ring"
+    },
+    "toast": {
+      "info": "Info toast",
+      "success": "Success",
+      "warning": "Warning",
+      "error": "Error",
+      "infoMsg": "Direct P2P connection established.",
+      "successMsg": "Download “Archive_4K.tar” completed and verified.",
+      "warningMsg": "Peer limit reached — 2 peers queued.",
+      "errorMsg": "Not enough free disk space."
+    }
+  }
+}

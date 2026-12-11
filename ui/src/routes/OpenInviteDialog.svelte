@@ -14,7 +14,21 @@
   import { api, type InvitePreviewDto } from '$lib/api';
   import { pickTargetDirectory } from '$lib/dialogs';
   import { formatAppError } from '$lib/errors';
-  import { buildFileTree, flattenFileTree, type FileTreeNode } from '$lib/fileTree';
+  import {
+    buildFileTreeIndex,
+    calculateVirtualWindow,
+    clearFileSelection,
+    computeScrollTopForIndex,
+    computeSelectionAggregates,
+    DEFAULT_VIRTUAL_OVERSCAN,
+    findParentFlatIndex,
+    flattenFileTree,
+    getNodeCheckState,
+    selectAllFiles,
+    toggleNodeSelection,
+    type FileTreeNode,
+    type SelectionAggregates,
+  } from '$lib/fileTree';
   import { formatBytes } from '$lib/format';
   import { locale, t } from '$lib/i18n';
   import { settings } from '$lib/stores/settings';
@@ -32,6 +46,20 @@
     onclose,
   }: OpenInviteDialogProps = $props();
 
+  const ROW_HEIGHT = 28;
+  const DEFAULT_VIEWPORT_HEIGHT = 224;
+  const OVERSCAN = DEFAULT_VIRTUAL_OVERSCAN;
+  const EMPTY_AGGREGATES: SelectionAggregates = {
+    selectedCount: 0,
+    selectedBytes: 0,
+    totalFiles: 0,
+    allSelected: false,
+    someSelected: false,
+    dirSelectedCounts: new Map(),
+  };
+
+  const treeIdPrefix = `qbl-tree-${Math.random().toString(36).slice(2, 9)}`;
+
   let inviteText = $state('');
   let inspecting = $state(false);
   let inspectError = $state<string | null>(null);
@@ -42,26 +70,50 @@
   let starting = $state(false);
   let startError = $state<string | null>(null);
   let fileInputEl: HTMLInputElement | undefined = $state();
+  let treeListEl: HTMLDivElement | undefined = $state();
+  let scrollTop = $state(0);
+  let viewportHeight = $state(DEFAULT_VIEWPORT_HEIGHT);
+  let focusedIndex = $state(0);
+  let treeHasFocus = $state(false);
   let wasOpen = false;
   let lastAppliedInitialText: string | null = null;
   let inspectToken = 0;
 
-  const tree = $derived(preview ? buildFileTree(preview.files) : []);
-  const flatNodes = $derived(flattenFileTree(tree, collapsedDirs));
+  const treeIndex = $derived(preview ? buildFileTreeIndex(preview.files) : null);
+  const flatNodes = $derived(treeIndex ? flattenFileTree(treeIndex.roots, collapsedDirs) : []);
+  const selectionAggregates = $derived(
+    treeIndex ? computeSelectionAggregates(treeIndex, selectedIndices) : EMPTY_AGGREGATES,
+  );
 
-  const totalFiles = $derived(preview?.files.length ?? 0);
-  const selectedCount = $derived(selectedIndices.size);
-  const allSelected = $derived(totalFiles > 0 && selectedCount === totalFiles);
-  const someSelected = $derived(selectedCount > 0 && selectedCount < totalFiles);
+  const totalFiles = $derived(treeIndex?.totalFiles ?? 0);
+  const selectedCount = $derived(selectionAggregates.selectedCount);
+  const selectedBytes = $derived(selectionAggregates.selectedBytes);
+  const allSelected = $derived(selectionAggregates.allSelected);
+  const someSelected = $derived(selectionAggregates.someSelected);
 
-  const selectedBytes = $derived.by(() => {
-    if (!preview) return 0;
-    let sum = 0;
-    for (const idx of selectedIndices) {
-      sum += preview.files[idx]?.size ?? 0;
-    }
-    return sum;
-  });
+  const virtualWindow = $derived(
+    calculateVirtualWindow({
+      totalCount: flatNodes.length,
+      rowHeight: ROW_HEIGHT,
+      scrollTop,
+      viewportHeight,
+      overscan: OVERSCAN,
+    }),
+  );
+  const visibleNodes = $derived(flatNodes.slice(virtualWindow.startIndex, virtualWindow.endIndex));
+
+  const safeFocusedIndex = $derived(
+    flatNodes.length > 0 ? Math.min(focusedIndex, flatNodes.length - 1) : -1,
+  );
+  const activeDescendantId = $derived(
+    safeFocusedIndex >= virtualWindow.startIndex && safeFocusedIndex < virtualWindow.endIndex
+      ? rowDomId(safeFocusedIndex)
+      : undefined,
+  );
+
+  function rowDomId(index: number): string {
+    return `${treeIdPrefix}-row-${index}`;
+  }
 
   function setIndeterminate(node: HTMLInputElement, value: boolean) {
     node.indeterminate = value;
@@ -80,10 +132,43 @@
     preview = null;
     selectedIndices = new Set();
     collapsedDirs = new Set();
+    scrollTop = 0;
+    viewportHeight = DEFAULT_VIEWPORT_HEIGHT;
+    focusedIndex = 0;
+    treeHasFocus = false;
     targetDir = $settings.download_dir;
     starting = false;
     startError = null;
   }
+
+  $effect(() => {
+    const el = treeListEl;
+    if (!el) return;
+
+    const measure = () => {
+      const h = el.clientHeight;
+      if (h > 0) {
+        viewportHeight = h;
+      }
+    };
+
+    measure();
+
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  $effect(() => {
+    const el = treeListEl;
+    if (!el) return;
+    const maxScroll = Math.max(0, flatNodes.length * ROW_HEIGHT - viewportHeight);
+    if (scrollTop > maxScroll) {
+      scrollTop = maxScroll;
+      el.scrollTop = maxScroll;
+    }
+  });
 
   $effect(() => {
     if (open && !wasOpen) {
@@ -121,8 +206,18 @@
       const result = await api.inviteInspect({ text: trimmed });
       if (token !== inspectToken) return;
       preview = result;
-      selectedIndices = new Set(result.files.map((_, idx) => idx));
+      const nextSelected = new Set<number>();
+      for (let i = 0; i < result.files.length; i += 1) {
+        nextSelected.add(i);
+      }
+      selectedIndices = nextSelected;
       collapsedDirs = new Set();
+      scrollTop = 0;
+      viewportHeight = DEFAULT_VIEWPORT_HEIGHT;
+      focusedIndex = 0;
+      if (treeListEl) {
+        treeListEl.scrollTop = 0;
+      }
     } catch (err) {
       if (token !== inspectToken) return;
       preview = null;
@@ -169,39 +264,18 @@
   }
 
   function toggleSelectAll() {
-    if (!preview) return;
-    if (allSelected) {
-      selectedIndices = new Set();
-    } else {
-      selectedIndices = new Set(preview.files.map((_, idx) => idx));
-    }
+    if (!treeIndex) return;
+    selectedIndices = allSelected ? clearFileSelection() : selectAllFiles(treeIndex);
   }
 
-  function isNodeChecked(node: FileTreeNode): boolean {
-    if (node.leafIndices.length === 0) return false;
-    return node.leafIndices.every((idx) => selectedIndices.has(idx));
-  }
-
-  function isNodeIndeterminate(node: FileTreeNode): boolean {
-    if (!node.isDir || node.leafIndices.length === 0) return false;
-    let count = 0;
-    for (const idx of node.leafIndices) {
-      if (selectedIndices.has(idx)) count += 1;
-    }
-    return count > 0 && count < node.leafIndices.length;
-  }
-
-  function toggleNodeSelection(node: FileTreeNode) {
-    const next = new Set(selectedIndices);
-    const checked = isNodeChecked(node);
-    for (const idx of node.leafIndices) {
-      if (checked) {
-        next.delete(idx);
-      } else {
-        next.add(idx);
-      }
-    }
-    selectedIndices = next;
+  function handleToggleNodeSelection(node: FileTreeNode) {
+    if (!treeIndex) return;
+    selectedIndices = toggleNodeSelection(
+      treeIndex,
+      selectedIndices,
+      node,
+      selectionAggregates,
+    );
   }
 
   function toggleDirCollapsed(dirId: string) {
@@ -212,6 +286,138 @@
       next.add(dirId);
     }
     collapsedDirs = next;
+  }
+
+  function handleTreeScroll(event: Event) {
+    const el = event.currentTarget as HTMLDivElement;
+    scrollTop = el.scrollTop;
+  }
+
+  function scrollRowIntoView(index: number) {
+    const el = treeListEl;
+    const effectiveViewport = el && el.clientHeight > 0 ? el.clientHeight : viewportHeight;
+    const nextTop = computeScrollTopForIndex(
+      index,
+      ROW_HEIGHT,
+      el ? el.scrollTop : scrollTop,
+      effectiveViewport,
+      flatNodes.length,
+    );
+    scrollTop = nextTop;
+    if (el && el.scrollTop !== nextTop) {
+      el.scrollTop = nextTop;
+    }
+  }
+
+  function focusRow(index: number) {
+    if (flatNodes.length === 0) return;
+    const clamped = Math.min(Math.max(0, index), flatNodes.length - 1);
+    focusedIndex = clamped;
+    scrollRowIntoView(clamped);
+  }
+
+  function handleTreeBlur(event: FocusEvent) {
+    const next = event.relatedTarget as Node | null;
+    if (!next || !treeListEl?.contains(next)) {
+      treeHasFocus = false;
+    }
+  }
+
+  function handleTreeKeydown(event: KeyboardEvent) {
+    if (flatNodes.length === 0) return;
+    const currentIndex = safeFocusedIndex >= 0 ? safeFocusedIndex : 0;
+    const node = flatNodes[currentIndex];
+    if (!node) return;
+
+    const target = event.target as HTMLElement | null;
+    const isNativeControl =
+      target instanceof HTMLInputElement || target instanceof HTMLButtonElement;
+    const isOnContainer = target === treeListEl;
+    const pageSize = Math.max(1, Math.floor(viewportHeight / ROW_HEIGHT));
+
+    switch (event.key) {
+      case 'ArrowDown':
+        event.preventDefault();
+        focusRow(currentIndex + 1);
+        if (!isOnContainer) treeListEl?.focus({ preventScroll: true });
+        break;
+
+      case 'ArrowUp':
+        event.preventDefault();
+        focusRow(currentIndex - 1);
+        if (!isOnContainer) treeListEl?.focus({ preventScroll: true });
+        break;
+
+      case 'PageDown':
+        event.preventDefault();
+        focusRow(currentIndex + pageSize);
+        if (!isOnContainer) treeListEl?.focus({ preventScroll: true });
+        break;
+
+      case 'PageUp':
+        event.preventDefault();
+        focusRow(currentIndex - pageSize);
+        if (!isOnContainer) treeListEl?.focus({ preventScroll: true });
+        break;
+
+      case 'Home':
+        event.preventDefault();
+        focusRow(0);
+        if (!isOnContainer) treeListEl?.focus({ preventScroll: true });
+        break;
+
+      case 'End':
+        event.preventDefault();
+        focusRow(flatNodes.length - 1);
+        if (!isOnContainer) treeListEl?.focus({ preventScroll: true });
+        break;
+
+      case 'ArrowRight':
+        event.preventDefault();
+        if (node.isDir) {
+          if (collapsedDirs.has(node.id)) {
+            toggleDirCollapsed(node.id);
+          } else if (node.children.length > 0 && currentIndex + 1 < flatNodes.length) {
+            focusRow(currentIndex + 1);
+          }
+        }
+        if (!isOnContainer) treeListEl?.focus({ preventScroll: true });
+        break;
+
+      case 'ArrowLeft':
+        event.preventDefault();
+        if (node.isDir && !collapsedDirs.has(node.id)) {
+          toggleDirCollapsed(node.id);
+        } else {
+          const parentIdx = findParentFlatIndex(flatNodes, currentIndex);
+          if (parentIdx >= 0) {
+            focusRow(parentIdx);
+          }
+        }
+        if (!isOnContainer) treeListEl?.focus({ preventScroll: true });
+        break;
+
+      case ' ':
+        if (!isNativeControl) {
+          event.preventDefault();
+          handleToggleNodeSelection(node);
+        }
+        break;
+
+      case 'Enter':
+        if (!isNativeControl) {
+          event.preventDefault();
+          if (node.isDir) {
+            toggleDirCollapsed(node.id);
+          } else {
+            handleToggleNodeSelection(node);
+          }
+        }
+        break;
+
+      default:
+        break;
+    }
   }
 
   async function handleBrowseTargetDir() {
@@ -347,17 +553,49 @@
           </div>
         {/if}
 
-        <div class="tree-list" role="tree" aria-label={preview.name}>
-          {#each flatNodes as node (node.id)}
+        <div
+          bind:this={treeListEl}
+          class="tree-list"
+          role="tree"
+          tabindex="0"
+          aria-label={preview.name}
+          aria-multiselectable="true"
+          aria-activedescendant={activeDescendantId}
+          onscroll={handleTreeScroll}
+          onkeydown={handleTreeKeydown}
+          onfocusin={() => (treeHasFocus = true)}
+          onfocusout={handleTreeBlur}
+        >
+          {#if virtualWindow.topSpacerHeight > 0}
             <div
+              class="tree-spacer"
+              style:height="{virtualWindow.topSpacerHeight}px"
+              aria-hidden="true"
+            ></div>
+          {/if}
+
+          {#each visibleNodes as node, offset (node.id)}
+            {@const rowIndex = virtualWindow.startIndex + offset}
+            {@const checkState = getNodeCheckState(node, selectedIndices, selectionAggregates)}
+            <div
+              id={rowDomId(rowIndex)}
               class="tree-row"
+              class:is-active={treeHasFocus && rowIndex === safeFocusedIndex}
               role="treeitem"
-              aria-selected={isNodeChecked(node)}
+              tabindex="-1"
+              aria-level={node.depth + 1}
+              aria-posinset={rowIndex + 1}
+              aria-setsize={flatNodes.length}
+              aria-selected={checkState === 'checked'}
+              aria-expanded={node.isDir ? !collapsedDirs.has(node.id) : undefined}
+              style:height="{ROW_HEIGHT}px"
               style:padding-left="calc(var(--space-3) + var(--space-4) * {node.depth})"
+              onpointerdown={() => (focusedIndex = rowIndex)}
             >
               {#if node.isDir}
                 <button
                   type="button"
+                  tabindex="-1"
                   class="chevron-btn"
                   aria-label={node.name}
                   onclick={() => toggleDirCollapsed(node.id)}
@@ -374,10 +612,12 @@
 
               <input
                 type="checkbox"
+                tabindex="-1"
                 class="checkbox"
-                checked={isNodeChecked(node)}
-                use:setIndeterminate={isNodeIndeterminate(node)}
-                onchange={() => toggleNodeSelection(node)}
+                aria-label={node.name}
+                checked={checkState === 'checked'}
+                use:setIndeterminate={checkState === 'indeterminate'}
+                onchange={() => handleToggleNodeSelection(node)}
               />
 
               <span class="node-icon" aria-hidden="true">
@@ -392,6 +632,14 @@
               <span class="node-size tabular-nums">{formatBytes(node.size, $locale)}</span>
             </div>
           {/each}
+
+          {#if virtualWindow.bottomSpacerHeight > 0}
+            <div
+              class="tree-spacer"
+              style:height="{virtualWindow.bottomSpacerHeight}px"
+              aria-hidden="true"
+            ></div>
+          {/if}
         </div>
       </div>
 
@@ -527,16 +775,29 @@
 
   .tree-list {
     max-height: calc(var(--space-16) * 3.5);
-    overflow-y: auto;
-    padding: var(--space-1) var(--space-0);
+    overflow: auto;
+    padding: var(--space-0);
+  }
+
+  .tree-list:focus-visible {
+    outline: var(--border-width) solid var(--color-accent);
+    outline-offset: calc(var(--border-width) * -1);
+    box-shadow: inset 0 0 0 var(--border-width) var(--color-accent);
+  }
+
+  .tree-spacer {
+    width: 100%;
+    flex-shrink: 0;
+    pointer-events: none;
   }
 
   .tree-row {
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    padding-top: var(--space-1-5);
-    padding-bottom: var(--space-1-5);
+    height: var(--control-height-sm);
+    padding-top: var(--space-0);
+    padding-bottom: var(--space-0);
     padding-right: var(--space-3);
     font-size: var(--text-xs);
     transition: background-color var(--duration-instant) var(--ease-standard);
@@ -544,6 +805,10 @@
 
   .tree-row:hover {
     background-color: var(--color-surface-subtle);
+  }
+
+  .tree-row.is-active {
+    background-color: var(--color-accent-subtle);
   }
 
   .chevron-btn {

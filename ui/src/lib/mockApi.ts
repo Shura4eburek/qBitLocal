@@ -910,6 +910,47 @@ function stopTickerIfIdle(): void {
   }
 }
 
+let cachedBigInvitePreview: InvitePreviewDto | null = null;
+
+function getBigMockInvitePreview(): InvitePreviewDto {
+  if (cachedBigInvitePreview) {
+    return cachedBigInvitePreview;
+  }
+
+  const batches = 12;
+  const subdirs = ['frames', 'masks', 'meta', 'proxies', 'thumbs'] as const;
+  const filesPerSubdir = 200;
+  const files: InvitePreviewDto['files'] = [
+    { path: 'README.md', size: 6_144 },
+    { path: 'manifest.json', size: 1_245_184 },
+  ];
+  let totalSize = 6_144 + 1_245_184;
+
+  for (let b = 1; b <= batches; b += 1) {
+    const batchDir = `batch_${String(b).padStart(2, '0')}`;
+    for (let s = 0; s < subdirs.length; s += 1) {
+      const sub = subdirs[s];
+      const ext = sub === 'meta' ? 'json' : sub === 'thumbs' ? 'jpg' : 'png';
+      const baseSize = sub === 'meta' ? 4_096 : sub === 'thumbs' ? 32_768 : 262_144;
+      for (let f = 1; f <= filesPerSubdir; f += 1) {
+        const size = baseSize + ((b * 97 + s * 31 + f * 17) % 65_536);
+        totalSize += size;
+        files.push({
+          path: `${batchDir}/${sub}/item_${String(f).padStart(4, '0')}.${ext}`,
+          size,
+        });
+      }
+    }
+  }
+
+  cachedBigInvitePreview = {
+    name: 'Dataset_12k_Frames',
+    size: totalSize,
+    files,
+  };
+  return cachedBigInvitePreview;
+}
+
 function parseMockInvite(raw: string): InvitePreviewDto {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -923,9 +964,13 @@ function parseMockInvite(raw: string): InvitePreviewDto {
     };
   }
   const normalized = trimmed.replace(/^qbl:\/\/invite\//i, '');
+  const normalizedLower = normalized.toLowerCase();
+  if (normalizedLower === 'qbl-mock-big' || normalizedLower === 'mock:big') {
+    return getBigMockInvitePreview();
+  }
   const looksValid =
     normalized.startsWith('qbl1') ||
-    normalized.toLowerCase().endsWith('.qbl') ||
+    normalizedLower.endsWith('.qbl') ||
     normalized.startsWith('mock:');
 
   if (!looksValid || normalized.length < 10) {

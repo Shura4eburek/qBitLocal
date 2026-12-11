@@ -49,7 +49,7 @@ pub fn write_pseudo_random(path: &Path, size: u64, seed: u64) {
     let mut buf = vec![0u8; MIB as usize];
     let mut left = size;
     while left > 0 {
-        for w in buf.chunks_exact_mut(8) {
+        for w in buf.as_chunks_mut::<8>().0 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;

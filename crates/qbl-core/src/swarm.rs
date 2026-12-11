@@ -320,18 +320,16 @@ async fn handle(shared: &Shared, root: &[u8; 32], msg: Msg) {
                 return;
             }
             let mut topics = shared.lock();
-            if let Some(t) = topics.get_mut(root) {
-                if t.providers.insert(id) {
+            if let Some(t) = topics.get_mut(root)
+                && t.providers.insert(id) {
                     t.changed.notify_one();
                 }
-            }
         }
         Msg::Gone { endpoint_id } => {
-            if let Ok(id) = EndpointId::from_bytes(endpoint_id) {
-                if let Some(t) = shared.lock().get_mut(root) {
+            if let Ok(id) = EndpointId::from_bytes(endpoint_id)
+                && let Some(t) = shared.lock().get_mut(root) {
                     t.providers.remove(&id);
                 }
-            }
         }
         Msg::Stopped { .. } => {
             let valid = {

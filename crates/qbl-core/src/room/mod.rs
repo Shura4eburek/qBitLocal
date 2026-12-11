@@ -38,12 +38,17 @@ const MAX_KNOWN_PEERS: usize = 64;
 /// Catch-up asks for events from a little before our newest one, so that events created
 /// concurrently while we were away (with smaller Lamport times) are not missed.
 const CATCH_UP_WINDOW: u64 = 200;
+const JOIN_RESOLVE_RETRIES: u32 = 2;
+const JOIN_RESOLVE_PAUSE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum RoomMsg {
     Event(SignedEvent),
     Presence { endpoint_id: [u8; 32], nickname: String },
 }
+
+/// ((root hash, file), author nickname).
+pub(crate) type RoomFileEntry = (([u8; 32], FileInfo), Option<String>);
 
 #[derive(Debug, Clone)]
 pub(crate) struct FileInfo {
@@ -270,9 +275,13 @@ pub fn parse_cursor(text: &str) -> Result<EventKey> {
     if text.len() != 16 + 64 || !text.is_ascii() {
         return Err(bad());
     }
-    let lamport = u64::from_str_radix(&text[..16], 16).map_err(|_| bad())?;
+    let (lamport_hex, id_hex) = text.as_bytes().split_at(16);
+    let lamport = std::str::from_utf8(lamport_hex)
+        .ok()
+        .and_then(|h| u64::from_str_radix(h, 16).ok())
+        .ok_or_else(bad)?;
     let id: [u8; 32] = data_encoding::HEXLOWER
-        .decode(text[16..].as_bytes())
+        .decode(id_hex)
         .map_err(|_| bad())?
         .try_into()
         .map_err(|_| bad())?;
@@ -704,7 +713,15 @@ impl Rooms {
         if self.shared.lock().contains_key(&secret.0) {
             return self.info(&secret);
         }
-        let candidates = self.bootstrap_candidates(&secret, extra).await;
+        let mut candidates = self.bootstrap_candidates(&secret, extra).await;
+        // A room created a moment ago may not be in the rendezvous record yet.
+        for _ in 0..JOIN_RESOLVE_RETRIES {
+            if !candidates.is_empty() || self.shared.rendezvous.is_none() {
+                break;
+            }
+            tokio::time::sleep(JOIN_RESOLVE_PAUSE).await;
+            candidates = self.bootstrap_candidates(&secret, extra).await;
+        }
         if candidates.is_empty() {
             return Err(CoreError::RoomNotFound);
         }
@@ -737,14 +754,35 @@ impl Rooms {
         };
         self.shared.db.put_room(&rec)?;
         self.load_live(secret, &rec);
-        for e in &events {
+        match self.finish_join(secret, &events, &reached, &candidates).await {
+            Ok(info) => Ok(info),
+            Err(e) => {
+                // Do not leave a half-joined room behind.
+                let live = self.shared.lock().remove(&secret.0);
+                if let Some(t) = live.and_then(|mut l| l.task.take()) {
+                    t.abort();
+                }
+                let _ = self.shared.db.delete_room(&secret.0);
+                Err(e)
+            }
+        }
+    }
+
+    async fn finish_join(
+        &self,
+        secret: RoomSecret,
+        events: &[SignedEvent],
+        reached: &[EndpointId],
+        candidates: &[EndpointId],
+    ) -> Result<RoomInfo> {
+        for e in events {
             self.ingest(&secret, e);
         }
         self.save_record(&secret);
-        for p in &reached {
+        for p in reached {
             self.remember_peer(&secret, *p);
         }
-        let mut bootstrap = reached.clone();
+        let mut bootstrap = reached.to_vec();
         bootstrap.extend(candidates.iter().copied().filter(|p| !reached.contains(p)).take(4));
         self.subscribe(secret, bootstrap).await?;
         self.publish_event(
@@ -790,11 +828,10 @@ impl Rooms {
             let _ = self.publish_event(secret, Body::Leave).await;
         }
         let live = self.shared.lock().remove(&secret.0);
-        if let Some(mut l) = live {
-            if let Some(t) = l.task.take() {
+        if let Some(mut l) = live
+            && let Some(t) = l.task.take() {
                 t.abort();
             }
-        }
         self.shared.db.delete_room(&secret.0)?;
         Ok(())
     }
@@ -923,7 +960,8 @@ impl Rooms {
             .unwrap_or_default()
     }
 
-    pub(crate) fn files(&self, secret: &RoomSecret) -> Vec<(([u8; 32], FileInfo), Option<String>)> {
+    /// Files of the room with the author nickname, newest first.
+    pub(crate) fn files(&self, secret: &RoomSecret) -> Vec<RoomFileEntry> {
         let rooms = self.shared.lock();
         let Some(live) = rooms.get(&secret.0) else {
             return Vec::new();
@@ -945,7 +983,7 @@ impl Rooms {
     pub(crate) async fn tick(&self, n: u32) {
         let secrets: Vec<RoomSecret> = self.shared.lock().values().map(|l| l.secret).collect();
         for secret in secrets {
-            if n % PRESENCE_EVERY.as_secs() as u32 == 0 {
+            if n.is_multiple_of(PRESENCE_EVERY.as_secs() as u32) {
                 self.send_presence(&secret).await;
             }
             let (expired, publish) = {

@@ -93,6 +93,9 @@ pub(crate) struct DownloadRuntime {
     pub handle: Option<JoinHandle<()>>,
 }
 
+/// (is_share, id) of a transfer paused by [`Node::pause_all`].
+pub(crate) type PausedEntry = (bool, [u8; 32]);
+
 pub(crate) struct Inner {
     pub data_dir: PathBuf,
     pub config_dir: PathBuf,
@@ -123,7 +126,7 @@ pub(crate) struct Inner {
     pub started_net: (Option<String>, bool),
     /// Transfers paused by [`Node::pause_all`], resumed by [`Node::resume_all`]:
     /// (is_share, id).
-    pub paused_all: Mutex<Option<Vec<(bool, [u8; 32])>>>,
+    pub paused_all: Mutex<Option<Vec<PausedEntry>>>,
 }
 
 impl Inner {
@@ -192,6 +195,9 @@ where
         .await
         .map_err(|e| CoreError::Internal(format!("blocking task: {e}")))?
 }
+
+/// Gap between background ticks that means the computer slept.
+const WAKE_GAP: Duration = Duration::from_secs(10);
 
 pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
@@ -553,6 +559,7 @@ impl Node {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_status: Option<NetStatus> = None;
+            let mut last_tick = std::time::Instant::now();
             let mut n = 0u32;
             loop {
                 tokio::select! {
@@ -561,8 +568,15 @@ impl Node {
                 }
                 inner.provider.tick().await;
                 n = n.wrapping_add(1);
+                // A long gap between 1-second ticks = the computer slept: rebind sockets
+                // and look for paths again instead of waiting for timeouts.
+                if last_tick.elapsed() > WAKE_GAP {
+                    tracing::info!("resumed after sleep, refreshing the network");
+                    inner.endpoint.network_change().await;
+                }
+                last_tick = std::time::Instant::now();
                 inner.rooms.tick(n).await;
-                if n % 30 == 0 {
+                if n.is_multiple_of(30) {
                     inner.swarm.announce().await;
                 }
                 let watched = *inner.watched.lock().unwrap_or_else(PoisonError::into_inner);
@@ -575,7 +589,7 @@ impl Node {
                         });
                     }
                 }
-                if n % 2 == 0 {
+                if n.is_multiple_of(2) {
                     let status = inner.net.net_status();
                     if last_status.as_ref() != Some(&status) {
                         inner.bus.emit(CoreEvent::NetStatus {

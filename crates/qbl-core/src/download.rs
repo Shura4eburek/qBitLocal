@@ -334,8 +334,8 @@ async fn run(
         live,
         queue_pos,
     };
-    if let Err(e) = cx.drive().await {
-        if !cx.cancel.is_cancelled() {
+    if let Err(e) = cx.drive().await
+        && !cx.cancel.is_cancelled() {
             tracing::warn!("download {} failed: {e}", id_to_hex(&id));
             let _ = cx
                 .set_state(DownloadState::Error {
@@ -343,7 +343,6 @@ async fn run(
                 })
                 .await;
         }
-    }
     inner.downloads().remove(&id);
 }
 
@@ -828,11 +827,10 @@ async fn append_line(path: &Path, line: &str) -> Result<()> {
 
 /// Deletes `<target>/.qbl-store/<id>` and the parent when nothing else is left in it.
 fn remove_store_dir(dir: &Path, target: &Path) {
-    if let Err(e) = std::fs::remove_dir_all(dir) {
-        if e.kind() != std::io::ErrorKind::NotFound {
+    if let Err(e) = std::fs::remove_dir_all(dir)
+        && e.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!("cannot remove {}: {e}", dir.display());
         }
-    }
     // Fails (and that is fine) while other downloads still use the folder.
     let _ = std::fs::remove_dir(target.join(STORE_DIR));
 }
@@ -975,12 +973,12 @@ impl Node {
         // A concurrent start of the same invite: the first record wins.
         let created = inner
             .db(move |db| match db.get_download(&saved.id)? {
-                Some(existing) => Ok(Err(existing)),
+                Some(existing) => Ok(Err(Box::new(existing))),
                 None => db.put_download(&saved).map(|()| Ok(())),
             })
             .await?;
         if let Err(existing) = created {
-            return Ok(self.with_live(existing));
+            return Ok(self.with_live(*existing));
         }
         inner.bus.emit(CoreEvent::TransferState {
             id: id_to_hex(&id),

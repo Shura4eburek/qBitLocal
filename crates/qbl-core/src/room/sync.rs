@@ -122,7 +122,7 @@ impl SyncHandler {
             return None;
         };
         let expected = sync_proof(&room.room_key(), &nonce, client.as_bytes());
-        if !bool::from(constant_time_eq(&proof, &expected)) {
+        if !constant_time_eq(&proof, &expected) {
             write(send, &ServerMsg::Denied).await?;
             return None;
         }
@@ -192,14 +192,13 @@ pub(crate) async fn pull(
             return Err(PullError::Failed);
         };
         // The cursor of the next page is the last event of this one.
-        if let Some(last) = events.last() {
-            if let Some(ev) = last.verify(&topic) {
+        if let Some(last) = events.last()
+            && let Some(ev) = last.verify(&topic) {
                 after = Some(EventKey {
                     lamport: ev.ev.lamport,
                     id: ev.id,
                 });
             }
-        }
         out.extend(events);
         if !more || out.len() >= MAX_EVENTS {
             break;

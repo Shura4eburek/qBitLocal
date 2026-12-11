@@ -50,7 +50,7 @@ impl Body {
             }
             Body::Meta { name, member_limit } => {
                 let n = name.trim().chars().count();
-                n >= 1 && n <= MAX_NAME_CHARS && (MIN_MEMBERS..=MAX_MEMBERS).contains(member_limit)
+                (1..=MAX_NAME_CHARS).contains(&n) && (MIN_MEMBERS..=MAX_MEMBERS).contains(member_limit)
             }
             Body::FileShared { name, invite, .. } => {
                 !name.is_empty() && name.chars().count() <= 255 && invite.len() <= 4096

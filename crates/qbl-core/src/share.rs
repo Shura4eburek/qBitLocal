@@ -546,7 +546,7 @@ impl Provider {
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             if let Err(reason) = verdict {
-                self.set_state(&root.as_bytes().to_owned(), ShareState::Error { reason })
+                self.set_state(root.as_bytes(), ShareState::Error { reason })
                     .await;
                 return Verdict::Denied;
             }
@@ -718,12 +718,11 @@ impl Provider {
             for c in st.conns.values_mut() {
                 c.rate = c.sent.saturating_sub(c.last_sent);
                 c.last_sent = c.sent;
-                if now.duration_since(c.last_active) >= idle_limit {
-                    if let Some(h) = c.handle.take() {
+                if now.duration_since(c.last_active) >= idle_limit
+                    && let Some(h) = c.handle.take() {
                         tracing::debug!("closing an idle connection of {:?}", c.peer);
                         h.close(0u32.into(), b"idle");
                     }
-                }
             }
             let mut peers: HashMap<Hash, HashSet<u64>> = HashMap::new();
             for ((conn, _), root) in &st.requests {
@@ -896,7 +895,7 @@ impl Node {
                 rec.uploaded_bytes = n;
             }
         }
-        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        list.sort_by_key(|r| std::cmp::Reverse(r.created_at));
         Ok(list)
     }
 

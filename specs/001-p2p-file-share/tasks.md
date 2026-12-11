@@ -108,21 +108,21 @@ description: "Task list for qBitLocal — P2P-обмен файлами и по�
 
 ### Tests
 
-- [ ] T041 [P] [US3] Unit `crates/qbl-core/src/room/id.rs` и `crypto.rs` (#[cfg(test)]): формат `qbl-` + base32 с дефисами каждые 6 символов, ввод игнорирует дефисы/пробелы/регистр; HKDF-производные детерминированы; seal/open; неверная подпись/ключ → отброс
-- [ ] T042 [P] [US3] Integration `crates/qbl-core/tests/room.rs`: A,B,C в комнате (bootstrap через кэш/прямой адрес, без pkarr), чат ≤ 2 с, C офлайн → догон через room-sync; A офлайн → B↔C работают; `member_limit=2` → третий получает `RoomFull`; room-sync без верного challenge-ответа отклоняется
+- [x] T041 [P] [US3] Unit `crates/qbl-core/src/room/id.rs` и `crypto.rs` (#[cfg(test)]): формат `qbl-` + base32 с дефисами каждые 6 символов, ввод игнорирует дефисы/пробелы/регистр; HKDF-производные детерминированы; seal/open; неверная подпись/ключ → отброс
+- [x] T042 [P] [US3] Integration `crates/qbl-core/tests/room.rs`: A,B,C в комнате (bootstrap через кэш/прямой адрес, без pkarr), чат ≤ 2 с, C офлайн → догон через room-sync; A офлайн → B↔C работают; `member_limit=2` → третий получает `RoomFull`; room-sync без верного challenge-ответа отклоняется
 
 ### Implementation
 
-- [ ] T043 [P] [US3] `crates/qbl-core/src/room/id.rs`: `RoomSecret` 16 B, отображение/парсинг, HKDF-BLAKE3 с контекстами `"qbl room key v1"`, `"qbl room topic v1"`, `"qbl room rendezvous v1"`
-- [ ] T044 [P] [US3] `crates/qbl-core/src/room/crypto.rs`: XChaCha20-Poly1305 seal/open с `room_key`; подпись/проверка событий endpoint-ключом
-- [ ] T045 [US3] `crates/qbl-core/src/room/event.rs`: `RoomEvent { id = blake3(signed bytes), author, lamport (max(seen)+1), wall_time, body }`, body: `Chat{text ≤ 4000}`, `FileShared{root_hash, name, size, file_count}`, `FileRemoved{root_hash}` (только автор FileShared), `Meta{name, member_limit}` (только создатель; name «string 1–64», member_limit по умолчанию 20, «2–50»), `Join{nickname}`, `Leave`; валидация, дедуп, порядок (lamport, wall_time, id)
-- [ ] T046 [US3] `crates/qbl-core/src/room/sync.rs`: ALPN `qbl/room-sync/1` — challenge-response `blake3_keyed(room_key, nonce || client_endpoint_id)`, `SyncRequest{topic_id, after, limit ≤ 1000}` → поток событий + `End{more}`; `RoomFull` при presence ≥ member_limit для неизвестного клиента
-- [ ] T047 [US3] `crates/qbl-core/src/room/rendezvous.rs`: pkarr-запись TXT `_qbl` (зашифрованный список ≤ 20 EndpointId, TTL 30 мин), publish каждые 30 мин и при входе/выходе через n0 pkarr relay, Mainline DHT если `use_dht`; resolve при входе по ID; объединение с кэшем `known_peers` (≤ 64, LRU)
-- [ ] T048 [US3] `crates/qbl-core/src/room/mod.rs`: create/join/leave/list, gossip-подписка на topic_id, `Presence` каждые 60 с, применение лимита участников (отказ в hello/sync, не добавлять в gossip-вид), сохранение событий в store, `last_read`/непрочитанные, `FileShared` → раздача через share.rs, скачивание файла комнаты от любого участника с ним
-- [ ] T049 [US3] Команды `src-tauri/src/commands.rs`: `room_create, room_join, room_list, room_leave, room_messages, room_send, room_share_file, room_download_file`; уведомление о новом сообщении, если окно не в фокусе
-- [ ] T050 [P] [US3] Стор `ui/src/lib/stores/rooms.ts` (список, непрочитанные, presence, пагинация сообщений)
-- [ ] T051 [US3] Экран `ui/src/routes/Rooms.svelte`: список комнат (имя, онлайн, непрочитанные), кнопки «Создать комнату» (диалог: имя, лимит) и «Присоединиться к постоянной комнате» (ввод ID); ошибки «Комната не найдена или никого нет онлайн», «Комната заполнена»
-- [ ] T052 [US3] Экран `ui/src/routes/RoomView.svelte`: чат (лента, автоскролл, подгрузка вверх, поле ввода Enter/Shift+Enter), панель участников онлайн, вкладка «Файлы» (выложить файл, скачать, удалить своё), копирование ID комнаты, «Покинуть комнату»
+- [x] T043 [P] [US3] `crates/qbl-core/src/room/id.rs`: `RoomSecret` 16 B, отображение/парсинг, HKDF-BLAKE3 с контекстами `"qbl room key v1"`, `"qbl room topic v1"`, `"qbl room rendezvous v1"`
+- [x] T044 [P] [US3] `crates/qbl-core/src/room/crypto.rs`: XChaCha20-Poly1305 seal/open с `room_key`; подпись/проверка событий endpoint-ключом
+- [x] T045 [US3] `crates/qbl-core/src/room/event.rs`: `RoomEvent { id = blake3(signed bytes), author, lamport (max(seen)+1), wall_time, body }`, body: `Chat{text ≤ 4000}`, `FileShared{root_hash, name, size, file_count}`, `FileRemoved{root_hash}` (только автор FileShared), `Meta{name, member_limit}` (только создатель; name «string 1–64», member_limit по умолчанию 20, «2–50»), `Join{nickname}`, `Leave`; валидация, дедуп, порядок (lamport, wall_time, id)
+- [x] T046 [US3] `crates/qbl-core/src/room/sync.rs`: ALPN `qbl/room-sync/1` — challenge-response `blake3_keyed(room_key, nonce || client_endpoint_id)`, `SyncRequest{topic_id, after, limit ≤ 1000}` → поток событий + `End{more}`; `RoomFull` при presence ≥ member_limit для неизвестного клиента
+- [x] T047 [US3] `crates/qbl-core/src/room/rendezvous.rs`: pkarr-запись TXT `_qbl` (зашифрованный список ≤ 20 EndpointId, TTL 30 мин), publish каждые 30 мин и при входе/выходе через n0 pkarr relay, Mainline DHT если `use_dht`; resolve при входе по ID; объединение с кэшем `known_peers` (≤ 64, LRU)
+- [x] T048 [US3] `crates/qbl-core/src/room/mod.rs`: create/join/leave/list, gossip-подписка на topic_id, `Presence` каждые 60 с, применение лимита участников (отказ в hello/sync, не добавлять в gossip-вид), сохранение событий в store, `last_read`/непрочитанные, `FileShared` → раздача через share.rs, скачивание файла комнаты от любого участника с ним
+- [x] T049 [US3] Команды `src-tauri/src/commands.rs`: `room_create, room_join, room_list, room_leave, room_messages, room_send, room_share_file, room_download_file`; уведомление о новом сообщении, если окно не в фокусе
+- [x] T050 [P] [US3] Стор `ui/src/lib/stores/rooms.ts` (список, непрочитанные, presence, пагинация сообщений)
+- [x] T051 [US3] Экран `ui/src/routes/Rooms.svelte`: список комнат (имя, онлайн, непрочитанные), кнопки «Создать комнату» (диалог: имя, лимит) и «Присоединиться к постоянной комнате» (ввод ID); ошибки «Комната не найдена или никого нет онлайн», «Комната заполнена»
+- [x] T052 [US3] Экран `ui/src/routes/RoomView.svelte`: чат (лента, автоскролл, подгрузка вверх, поле ввода Enter/Shift+Enter), панель участников онлайн, вкладка «Файлы» (выложить файл, скачать, удалить своё), копирование ID комнаты, «Покинуть комнату»
 
 **Checkpoint**: все три истории работают.
 

@@ -25,6 +25,10 @@
 | `room_send` | `{ id, text }` | `RoomEventDto` |
 | `room_share_file` | `{ id, path }` | `RoomEventDto` |
 | `room_download_file` | `{ id, root_hash, target_dir? }` | `DownloadDto` |
+| `room_remove_file` | `{ id, root_hash }` | `RoomEventDto` (только автор `FileShared`) |
+| `room_files` | `{ id }` | `RoomFileDto[]` (актуальный список файлов комнаты, новые первыми) |
+| `room_presence` | `{ id }` | `OnlinePeerDto[]` (кто онлайн сейчас, включая себя) |
+| `room_mark_read` | `{ id }` | — (всё прочитано, `unread_count = 0`) |
 | `settings_get` / `settings_set` | `Settings` | `Settings` |
 | `identity_get` / `identity_set_nickname` | `{ nickname }` | `{ endpoint_id, nickname }` |
 | `net_status` | — | `{ online, relay_url, home_relay, direct_addrs_count }` |
@@ -44,3 +48,14 @@
 - `PeerDto { endpoint_id, nickname|null, conn_type: Direct|Relay|Mixed|None, rtt_ms|null, down_rate, up_rate, progress: 0..1|null, state: Active|Queued|Idle }`. Для раздачи — получатели (Queued = ждёт слота в очереди `max_peers_per_share`), для загрузки — источники (отправитель и сидеры роя).
 - `DownloadDto.queuePos: number|null` — позиция в очереди у источника, когда `state = Queued` (все источники заняты, лимит соединений).
 - Остановка раздачи (`share_stop`) рассылает рою подписанный `Stopped`: сидеры перестают отдавать, у получателей файлы остаются.
+
+## Notes (US3)
+- `RoomDto { id, id_text, name, member_limit, unread_count, online_count }`. `id` — непрозрачный ключ комнаты для команд; `id_text` — ID для копирования (`qbl-xxxxxx-xxxxxx-…`), его вводят в «Присоединиться».
+- `RoomEventDto { id, room, author, author_nickname?, lamport, wall_time, mine, body }`:
+  - `id` — непрозрачный курсор (уникален, порядок событий = порядок курсоров); его передают в `room_messages.before` для подгрузки старых;
+  - `room` = `RoomDto.id`; `author` — EndpointId; `wall_time` — unix-секунды; `mine` — автор я;
+  - `body` (по полю `type`): `{type:"Chat", text}` · `{type:"FileShared", root_hash, name, size, file_count}` · `{type:"FileRemoved", root_hash}` · `{type:"Meta", name, member_limit}` · `{type:"Join", nickname}` · `{type:"Leave"}`.
+- `room_messages { id, before?, limit }` → события по возрастанию (самые новые — последние); без `before` — последние `limit`.
+- `RoomFileDto { root_hash, name, size, file_count, author, author_nickname?, wall_time, mine, download_id? }` — `download_id` есть, если файл уже скачивается/скачан (= `DownloadDto.id`).
+- `room://event` приходит и для своих событий (после `room_send`), UI дедуплицирует по `id`.
+- Ошибки входа: `RoomNotFound` («Комната не найдена или никого нет онлайн»), `RoomFull` («Комната заполнена»). Лимит участников: 2–50, по умолчанию 20; имя 1–64 символа; текст ≤ 4000.

@@ -1,0 +1,125 @@
+{
+  "app": {
+    "name": "qBitLocal",
+    "tagline": "Direct P2P file sharing and persistent rooms"
+  },
+  "common": {
+    "cancel": "Cancel",
+    "confirm": "Confirm",
+    "save": "Save",
+    "close": "Close",
+    "copy": "Copy",
+    "copied": "Copied",
+    "delete": "Delete",
+    "pause": "Pause",
+    "resume": "Resume",
+    "stop": "Stop",
+    "openFolder": "Open folder",
+    "retry": "Retry",
+    "loading": "Loading...",
+    "search": "Search",
+    "unlimited": "Unlimited"
+  },
+  "nav": {
+    "transfers": "Transfers",
+    "rooms": "Rooms",
+    "settings": "Settings"
+  },
+  "theme": {
+    "label": "Theme",
+    "light": "Light",
+    "dark": "Dark",
+    "system": "System"
+  },
+  "language": {
+    "label": "Language",
+    "ru": "Русский",
+    "en": "English"
+  },
+  "network": {
+    "online": "Online",
+    "offline": "Offline",
+    "direct": "Direct",
+    "relay": "Relay",
+    "mixed": "Mixed",
+    "queued": "Queued"
+  },
+  "transfers": {
+    "title": "Transfers",
+    "share": "Share",
+    "openInvite": "Open invite",
+    "emptyTitle": "No transfers yet",
+    "emptyDescription": "Drop a file or a .qbl invite into the window to start sharing.",
+    "peersCount": "{count} peers",
+    "eta": "{eta} left"
+  },
+  "rooms": {
+    "title": "Rooms",
+    "create": "Create room",
+    "join": "Join room",
+    "onlineCount": "{count} online"
+  },
+  "errors": {
+    "InvalidInvite": "Invalid invite code or file",
+    "NotFound": "Item not found",
+    "DiskFull": "Not enough free disk space",
+    "RoomFull": "Room is full",
+    "RoomNotFound": "Room not found or no members online",
+    "Io": "File read or write error",
+    "Network": "Network connection error",
+    "Internal": "Internal application error"
+  },
+  "showcase": {
+    "badge": "UI Kit · Showcase",
+    "title": "qBitLocal Design System",
+    "subtitle": "Calm neutral surfaces, a single accent color, 4-pt spacing scale, and token-driven primitives.",
+    "sections": {
+      "buttons": "Buttons",
+      "badges": "Badges & Status",
+      "progress": "Transfer Progress",
+      "inputs": "Inputs & Toggles",
+      "overlays": "Dialogs & Toasts",
+      "emptyState": "Empty State",
+      "formatters": "Formatters (format.ts)",
+      "tokens": "Color Tokens"
+    },
+    "buttons": {
+      "primary": "Share files",
+      "secondary": "Open invite",
+      "ghost": "Details",
+      "danger": "Stop sharing",
+      "loading": "Preparing...",
+      "small": "Compact"
+    },
+    "inputs": {
+      "nicknameLabel": "Display name",
+      "nicknamePlaceholder": "e.g. Alex",
+      "nicknameHint": "Visible to peers in transfers and rooms (1–32 characters).",
+      "inviteLabel": "Invite code or Room ID",
+      "invitePlaceholder": "qbl-xxxxxx-xxxxxx-xxxxxx",
+      "inviteError": "Invalid invite format — please check the code.",
+      "autostartTitle": "Launch on system login",
+      "autostartDesc": "Starts minimized in the system tray.",
+      "seedingTitle": "Keep seeding after completion",
+      "seedingDesc": "Helps other peers in the swarm download faster.",
+      "dhtTitle": "Mainline DHT (optional)",
+      "dhtDesc": "Additional room discovery without relay."
+    },
+    "dialog": {
+      "trigger": "Open dialog",
+      "title": "Stop sharing?",
+      "description": "New peers will no longer be able to connect and active downloads will be interrupted. Original files on disk remain untouched.",
+      "roomIdLabel": "Room ID to test focus ring"
+    },
+    "toast": {
+      "info": "Info toast",
+      "success": "Success",
+      "warning": "Warning",
+      "error": "Error",
+      "infoMsg": "Direct P2P connection established.",
+      "successMsg": "Download “Archive_4K.tar” completed and verified.",
+      "warningMsg": "Peer limit reached — 2 peers queued.",
+      "errorMsg": "Not enough free disk space."
+    }
+  }
+}

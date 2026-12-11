@@ -134,12 +134,12 @@ description: "Task list for qBitLocal — P2P-обмен файлами и по�
 
 **Independent Test**: лимит отдачи 1024 КБ/с → ≈ 1 МБ/с ±10%; автозапуск → после входа в систему в трее.
 
-- [ ] T053 [P] [US4] Integration `crates/qbl-core/tests/rate_limit.rs`: upload-лимит 1 МБ/с на 20 МБ → длительность 20 с ±10%; download-лимит аналогично; смена лимита на лету
-- [ ] T054 [US4] `crates/qbl-core/src/limits.rs` (скорость): глобальные token-bucket (governor) на download/upload, применение в provider/download-путях (по выводу T009), горячее обновление из settings
-- [ ] T055 [US4] Применение настроек в `crates/qbl-core/src/lib.rs`: смена `relay_url` пересоздаёт endpoint-конфиг relay, `use_dht`, `max_*`, `idle_disconnect_min` без перезапуска где возможно; иначе флаг «нужен перезапуск»
-- [ ] T056 [US4] Трей и окно `src-tauri/src/tray.rs`: иконка, меню (Открыть, Пауза всего, Выход), close_to_tray, start_minimized; автозапуск через tauri-plugin-autostart с аргументом `--minimized`
-- [ ] T057 [US4] Экран `ui/src/routes/Settings.svelte`: секции Общие (ник, язык, тема, автозапуск, трей, уведомления), Загрузки (папка, продолжать раздачу после завершения), Сеть (лимиты ↓/↑ КБ/с с «без лимита», макс. соединений, пиров на раздачу, idle-отключение, свой relay URL с валидацией, Mainline DHT с пояснением), О программе (версия, EndpointId)
-- [ ] T058 [US4] Онбординг `ui/src/routes/Onboarding.svelte`: первый запуск — ник и папка загрузок
+- [x] T053 [P] [US4] Integration `crates/qbl-core/tests/rate_limit.rs`: upload-лимит 1 МБ/с на 20 МБ → длительность 20 с ±10%; download-лимит аналогично; смена лимита на лету
+- [x] T054 [US4] `crates/qbl-core/src/limits.rs` (скорость): глобальные token-bucket (governor) на download/upload, применение в provider/download-путях (по выводу T009), горячее обновление из settings
+- [x] T055 [US4] Применение настроек в `crates/qbl-core/src/lib.rs`: смена `relay_url` пересоздаёт endpoint-конфиг relay, `use_dht`, `max_*`, `idle_disconnect_min` без перезапуска где возможно; иначе флаг «нужен перезапуск»
+- [x] T056 [US4] Трей и окно `src-tauri/src/tray.rs`: иконка, меню (Открыть, Пауза всего, Выход), close_to_tray, start_minimized; автозапуск через tauri-plugin-autostart с аргументом `--minimized`
+- [x] T057 [US4] Экран `ui/src/routes/Settings.svelte`: секции Общие (ник, язык, тема, автозапуск, трей, уведомления), Загрузки (папка, продолжать раздачу после завершения), Сеть (лимиты ↓/↑ КБ/с с «без лимита», макс. соединений, пиров на раздачу, idle-отключение, свой relay URL с валидацией, Mainline DHT с пояснением), О программе (версия, EndpointId)
+- [x] T058 [US4] Онбординг `ui/src/routes/Onboarding.svelte`: первый запуск — ник и папка загрузок
 
 ---
 

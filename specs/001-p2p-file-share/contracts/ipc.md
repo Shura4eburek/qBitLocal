@@ -31,6 +31,8 @@
 | `room_mark_read` | `{ id }` | — (всё прочитано, `unread_count = 0`) |
 | `settings_get` / `settings_set` | `Settings` | `Settings` |
 | `identity_get` / `identity_set_nickname` | `{ nickname }` | `{ endpoint_id, nickname }` |
+| `app_restart_required` | — | `boolean` (изменены `relay_url`/`use_dht` после запуска) |
+| `app_restart` | — | — (перезапуск приложения) |
 | `net_status` | — | `{ online, relay_url, home_relay, direct_addrs_count }` |
 
 ## Events (Rust → UI)
@@ -59,3 +61,10 @@
 - `RoomFileDto { root_hash, name, size, file_count, author, author_nickname?, wall_time, mine, download_id? }` — `download_id` есть, если файл уже скачивается/скачан (= `DownloadDto.id`).
 - `room://event` приходит и для своих событий (после `room_send`), UI дедуплицирует по `id`.
 - Ошибки входа: `RoomNotFound` («Комната не найдена или никого нет онлайн»), `RoomFull` («Комната заполнена»). Лимит участников: 2–50, по умолчанию 20; имя 1–64 символа; текст ≤ 4000.
+
+## Notes (US4)
+- `Settings` (snake_case): `autostart, start_minimized, close_to_tray, download_dir, download_limit_kbps (0 = без лимита), upload_limit_kbps (0 = без лимита), max_connections_total (1–1000), max_peers_per_share (1–64), idle_disconnect_min (1–120), relay_url (null = публичные relay n0; http(s) URL), use_dht, theme (system|light|dark), language (ru|en), notifications, keep_seeding_after_complete, onboarded`.
+- `settings_set` проверяет значения (ошибка `Internal` с текстом «invalid settings: …»), сохраняет и сразу применяет: лимиты скорости и соединений, idle, тему/язык (UI), автозапуск (включает/выключает запуск при входе с `--minimized`). `relay_url` и `use_dht` вступают в силу после перезапуска: UI после сохранения вызывает `app_restart_required` и предлагает «Перезапустить» (`app_restart`).
+- `onboarded = false` → при старте показывается онбординг (ник и папка загрузок); по завершении UI сохраняет `onboarded = true`.
+- Трей: «Открыть», «Пауза всего / Продолжить всё», «Выход». `close_to_tray` — закрытие окна прячет его в трей; `start_minimized` — при автозапуске окно не показывается.
+

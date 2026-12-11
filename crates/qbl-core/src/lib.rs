@@ -11,6 +11,7 @@ pub mod identity;
 pub mod invite;
 pub mod limits;
 pub mod net;
+pub mod room;
 pub(crate) mod sealed;
 pub mod settings;
 pub mod share;
@@ -115,6 +116,7 @@ pub(crate) struct Inner {
     /// Share/download open in the UI: its peers are pushed every second.
     pub watched: Mutex<Option<[u8; 32]>>,
     pub idle_override: Option<Duration>,
+    pub rooms: room::Rooms,
 }
 
 impl Inner {
@@ -266,10 +268,15 @@ impl Node {
             events,
             provider: provider.clone(),
         };
+        let sync_backend = Arc::new(room::LateBackend::default());
+        let rendezvous = !matches!(relay, RelayChoice::Disabled);
         let net = Net::builder(net_cfg)
             .accept(iroh_blobs::ALPN, gate)
             .accept(hello::ALPN, hello::HelloHandler {
                 provider: provider.clone(),
+            })
+            .accept(room::sync::ALPN, room::sync::SyncHandler {
+                backend: sync_backend.clone(),
             })
             .memory_lookup(lookup.clone())
             .bind()
@@ -277,6 +284,19 @@ impl Node {
         let endpoint = net.endpoint().clone();
         let (swarm, swarm_events) =
             swarm::Swarm::new(net.gossip().clone(), identity.secret_key.clone());
+
+        let rooms = room::Rooms::new(
+            identity.secret_key.clone(),
+            net.gossip().clone(),
+            endpoint.clone(),
+            db.clone(),
+            bus.clone(),
+            identity.nickname.clone(),
+            rendezvous,
+            settings.use_dht,
+        );
+        let backend: Arc<dyn room::sync::SyncBackend> = rooms.shared.clone();
+        let _ = sync_backend.0.set(backend);
 
         let inner = Arc::new(Inner {
             data_dir,
@@ -298,12 +318,14 @@ impl Node {
             swarm,
             watched: Mutex::new(None),
             idle_override: idle_disconnect,
+            rooms,
         });
         inner.apply_limits();
         let node = Node { inner };
         node.spawn_swarm_events(swarm_events);
         node.restore_shares().await?;
         node.restore_downloads().await?;
+        node.inner.rooms.restore().await?;
         node.spawn_background();
         Ok(node)
     }
@@ -318,6 +340,7 @@ impl Node {
         inner.tasks.close();
         inner.tasks.wait().await;
         inner.swarm.shutdown().await;
+        inner.rooms.shutdown().await;
         inner.provider.flush().await;
         if let Err(e) = inner.net.close().await {
             tracing::warn!("network shutdown: {e}");
@@ -370,6 +393,7 @@ impl Node {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = identity;
         self.inner.provider.set_nickname(&self.inner.nickname());
+        self.inner.rooms.set_nickname(&self.inner.nickname());
         Ok(self.identity())
     }
 
@@ -458,6 +482,7 @@ impl Node {
                 }
                 inner.provider.tick().await;
                 n = n.wrapping_add(1);
+                inner.rooms.tick(n).await;
                 if n % 30 == 0 {
                     inner.swarm.announce().await;
                 }

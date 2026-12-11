@@ -92,7 +92,8 @@ pub struct RoomRecord {
     pub created_by: Option<[u8; 32]>,
     /// Unix seconds.
     pub joined_at: u64,
-    pub last_read: Option<[u8; 32]>,
+    /// Last event read in the UI.
+    pub last_read: Option<EventKey>,
 }
 
 /// Position of a room event in the log; ordered by (lamport, id).

@@ -179,9 +179,45 @@ fn qbl_now() -> u64 {
         .unwrap_or_default()
 }
 
+/// Logs to stderr and to `<data>/logs/qbitlocal.log.<date>` (daily, last 7 files).
+/// Messages, room keys and invites are never logged by the core.
+fn init_logging(profile: Option<&str>) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::prelude::*;
+    use tracing_subscriber::{EnvFilter, fmt};
+    let filter = || {
+        EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new("info,iroh=warn,iroh_blobs=warn,iroh_gossip=warn,pkarr=warn"))
+    };
+    // Same folder as `app_data_dir()` of Tauri on Windows.
+    let dir = std::env::var_os("APPDATA")
+        .map(|d| with_profile(PathBuf::from(d).join("com.qbitlocal.app"), profile).join("logs"));
+    let file = dir.and_then(|dir| {
+        tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("qbitlocal")
+            .filename_suffix("log")
+            .max_log_files(7)
+            .build(dir)
+            .ok()
+    });
+    let (file_layer, guard) = match file {
+        Some(appender) => {
+            let (writer, guard) = tracing_appender::non_blocking(appender);
+            let layer = fmt::layer().with_ansi(false).with_writer(writer).with_filter(filter());
+            (Some(layer), Some(guard))
+        }
+        None => (None, None),
+    };
+    tracing_subscriber::registry()
+        .with(fmt::layer().with_filter(filter()))
+        .with(file_layer)
+        .init();
+    guard
+}
+
 fn main() {
-    tracing_subscriber::fmt::init();
     let profile = profile();
+    let _log_guard = init_logging(profile.as_deref());
     if let (Some(p), Some(local)) = (&profile, std::env::var_os("LOCALAPPDATA")) {
         // Two WebView2 instances cannot share one user data folder.
         let dir = PathBuf::from(local).join("com.qbitlocal.app").join("profiles").join(p).join("webview");
@@ -292,11 +328,10 @@ fn main() {
         .expect("failed to build the app");
 
     app.run(|app, event| {
-        if let RunEvent::Exit = event {
-            if let Some(state) = app.try_state::<AppState>() {
+        if let RunEvent::Exit = event
+            && let Some(state) = app.try_state::<AppState>() {
                 tauri::async_runtime::block_on(state.node.shutdown());
             }
-        }
     });
 }
 

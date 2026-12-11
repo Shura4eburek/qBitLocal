@@ -45,17 +45,26 @@
           "qbl"
         ],
         "name": "qBitLocal Invite",
-        "role": "Viewer"
+        "role": "Viewer",
+        "description": "Приглашение qBitLocal"
       }
     ],
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "languages": [
+          "Russian",
+          "English"
+        ],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
       },
       "webviewInstallMode": {
         "type": "embedBootstrapper"
       }
-    }
+    },
+    "shortDescription": "P2P-передача больших файлов и постоянные комнаты",
+    "category": "Utility"
   },
   "plugins": {
     "deep-link": {

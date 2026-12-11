@@ -135,6 +135,12 @@ async fn notify_completed(app: &AppHandle, node: &Node, id: &str) {
 fn main() {
     tracing_subscriber::fmt::init();
     let profile = profile();
+    if let (Some(p), Some(local)) = (&profile, std::env::var_os("LOCALAPPDATA")) {
+        // Two WebView2 instances cannot share one user data folder.
+        let dir = PathBuf::from(local).join("com.qbitlocal.app").join("profiles").join(p).join("webview");
+        // SAFETY: called at the start of main, before any other thread is spawned.
+        unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", dir) };
+    }
 
     let mut builder = tauri::Builder::default();
     // A profiled instance is a second copy for testing; it must not hand over to the first.

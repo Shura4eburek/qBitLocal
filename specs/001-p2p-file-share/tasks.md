@@ -38,11 +38,11 @@ description: "Task list for qBitLocal — P2P-обмен файлами и по�
 - [x] T013 [P] Store `crates/qbl-core/src/store.rs`: redb `state.redb`, таблицы shares, downloads, rooms, room_events (ключ (room, lamport, id)), room_peers; postcard-сериализация; методы CRUD
 - [x] T014 [P] Events `crates/qbl-core/src/events.rs`: `CoreEvent` (TransferProgress батч, TransferState, PeersUpdate, RoomEvent, RoomPresence, NetStatus) + broadcast-канал; батчер прогресса раз в 500 мс
 - [x] T015 Net `crates/qbl-core/src/net.rs`: `Endpoint` с secret key из identity, relay mode (default n0 / custom `relay_url` / disabled для тестов), discovery n0 + mDNS, `Router` с регистрацией ALPN; watcher типа пути (Direct/Relay/Mixed/None) по EndpointId; `net_status()`
-- [ ] T016 Фасад `crates/qbl-core/src/lib.rs`: `Node::start(NodeConfig{data_dir, ...})` поднимает identity, settings, store, net, blobs FsStore (`<data>/blobs`), gossip; `shutdown()`; `subscribe()` → CoreEvent; профиль через env `QBL_PROFILE` (отдельный data-dir)
-- [ ] T017 Tauri-каркас `src-tauri/src/main.rs`: запуск `Node` в tokio, `State<AppState>`, форвард CoreEvent → Tauri events по contracts/ipc.md (`transfer://progress`, `transfer://state`, `peers://update`, `room://event`, `room://presence`, `net://status`); плагины single-instance, dialog, opener, notification
-- [ ] T018 [P] DTO `src-tauri/src/dto.rs` (ShareDto, DownloadDto, InvitePreviewDto, PeerDto, RoomDto, RoomEventDto, AppError{code,message}) и `src-tauri/src/commands.rs` с `identity_get`, `identity_set_nickname`, `settings_get`, `settings_set`, `net_status`
-- [ ] T019 [P] Типизированный API `ui/src/lib/api.ts` (invoke/listen-обёртки по contracts/ipc.md, типы DTO) и сторы `ui/src/lib/stores/{net.ts,settings.ts}`
-- [ ] T020 Shell UI `ui/src/App.svelte` + `ui/src/lib/Sidebar.svelte`: боковая навигация (Передачи, Комнаты, Настройки), статус сети внизу (online, relay), роутинг по стору; тема из настроек → `data-theme`
+- [x] T016 Фасад `crates/qbl-core/src/lib.rs`: `Node::start(NodeConfig{data_dir, ...})` поднимает identity, settings, store, net, blobs FsStore (`<data>/blobs`), gossip; `shutdown()`; `subscribe()` → CoreEvent; профиль через env `QBL_PROFILE` (отдельный data-dir)
+- [x] T017 Tauri-каркас `src-tauri/src/main.rs`: запуск `Node` в tokio, `State<AppState>`, форвард CoreEvent → Tauri events по contracts/ipc.md (`transfer://progress`, `transfer://state`, `peers://update`, `room://event`, `room://presence`, `net://status`); плагины single-instance, dialog, opener, notification
+- [x] T018 [P] DTO `src-tauri/src/dto.rs` (ShareDto, DownloadDto, InvitePreviewDto, PeerDto, RoomDto, RoomEventDto, AppError{code,message}) и `src-tauri/src/commands.rs` с `identity_get`, `identity_set_nickname`, `settings_get`, `settings_set`, `net_status`
+- [x] T019 [P] Типизированный API `ui/src/lib/api.ts` (invoke/listen-обёртки по contracts/ipc.md, типы DTO) и сторы `ui/src/lib/stores/{net.ts,settings.ts}`
+- [x] T020 Shell UI `ui/src/App.svelte` + `ui/src/lib/Sidebar.svelte`: боковая навигация (Передачи, Комнаты, Настройки), статус сети внизу (online, relay), роутинг по стору; тема из настроек → `data-theme`
 
 **Checkpoint**: приложение запускается, показывает пустые экраны и статус сети.
 
@@ -57,21 +57,21 @@ description: "Task list for qBitLocal — P2P-обмен файлами и по�
 ### Tests
 
 - [x] T021 [P] [US1] Unit `crates/qbl-core/src/invite.rs` (#[cfg(test)]): roundtrip `qbl1`+base32(postcard(InviteV1)), `providers ≤ 4`, мусор/чужой префикс/неизвестная версия → `InvalidInvite`
-- [ ] T022 [P] [US1] Integration `crates/qbl-core/tests/transfer.rs`: файл и папка (вложенные, Unicode-имена) A→B на localhost, побайтное совпадение; выбор подмножества файлов (FR-011)
-- [ ] T023 [P] [US1] Integration `crates/qbl-core/tests/resume.rs`: прервать загрузку на ~50% (shutdown B), перезапустить B на том же data-dir → докачка без повторной загрузки полученного; отправитель офлайн → `WaitingForPeers`, вернулся → продолжение
+- [x] T022 [P] [US1] Integration `crates/qbl-core/tests/transfer.rs`: файл и папка (вложенные, Unicode-имена) A→B на localhost, побайтное совпадение; выбор подмножества файлов (FR-011)
+- [x] T023 [P] [US1] Integration `crates/qbl-core/tests/resume.rs`: прервать загрузку на ~50% (shutdown B), перезапустить B на том же data-dir → докачка без повторной загрузки полученного; отправитель офлайн → `WaitingForPeers`, вернулся → продолжение
 
 ### Implementation
 
 - [x] T024 [US1] `crates/qbl-core/src/invite.rs`: `InviteV1 { root_hash, name, total_size, file_count, providers (≤ 4), created_at }`, encode/decode, `.qbl`-файл (одна строка UTF-8), парсинг `qbl://invite/<text>`
-- [ ] T025 [US1] `crates/qbl-core/src/share.rs`: создание раздачи из файла/папки (обход, `ImportMode::TryReference`, `Collection`, прогресс `Preparing{progress}`), состояния `Preparing → Active ⇄ Paused → Stopped`, `Error{reason}` при изменении/удалении исходника; Stopped — удалить тег блоба; восстановление активных раздач при старте; `invite()`
-- [ ] T026 [US1] `crates/qbl-core/src/download.rs`: старт по приглашению (повторное открытие → существующая загрузка), проверка свободного места ≥ остаток (`DiskFull`), store в `<target>/.qbl-store`, состояния `Queued → Connecting → Downloading ⇄ Paused / WaitingForPeers → Verifying → Exporting → Completed`, `Error{reason}`; ретраи с backoff; выбор файлов; export TryReference с санитизацией имён под ОС; восстановление при старте; прогресс/скорость/ETA в CoreEvent
-- [ ] T027 [US1] Команды `src-tauri/src/commands.rs`: `share_create, share_list, share_pause, share_resume, share_stop, share_invite, share_save_invite, invite_inspect, download_start, download_list, download_pause, download_resume, download_remove, download_open_folder`
-- [ ] T028 [US1] Открытие приглашений ОС: `src-tauri/tauri.conf.json` — fileAssociations `.qbl`, deep-link схема `qbl`; `src-tauri/src/main.rs` — argv первого запуска и single-instance callback → событие `app://open-invite`
-- [ ] T029 [P] [US1] Стор `ui/src/lib/stores/transfers.ts` (подписка на progress/state, мердж с list)
-- [ ] T030 [US1] Экран `ui/src/routes/Transfers.svelte`: список раздач и загрузок (имя, размер, прогресс, скорость ↓/↑, ETA, бейдж «Напрямую»/«Relay», статус), действия пауза/продолжить/удалить/открыть папку; кнопки «Поделиться» и «Открыть приглашение»; drag-and-drop файла/.qbl в окно; EmptyState
-- [ ] T031 [US1] Диалог `ui/src/routes/ShareDialog.svelte`: выбор файла/папки, прогресс подготовки, затем «Сохранить приглашение» (.qbl) и «Скопировать ссылку»
-- [ ] T032 [US1] Диалог `ui/src/routes/OpenInviteDialog.svelte`: вставка текста/файла, превью (имя, размер, дерево файлов с чекбоксами), папка назначения, предупреждение о нехватке места, «Скачать»; открывается по `app://open-invite`
-- [ ] T033 [US1] Ошибки и уведомления: маппинг `AppError.code` → локализованные тосты в `ui/src/lib/errors.ts`; системное уведомление о завершении загрузки в `src-tauri/src/main.rs`
+- [x] T025 [US1] `crates/qbl-core/src/share.rs`: создание раздачи из файла/папки (обход, `ImportMode::TryReference`, `Collection`, прогресс `Preparing{progress}`), состояния `Preparing → Active ⇄ Paused → Stopped`, `Error{reason}` при изменении/удалении исходника; Stopped — удалить тег блоба; восстановление активных раздач при старте; `invite()`
+- [x] T026 [US1] `crates/qbl-core/src/download.rs`: старт по приглашению (повторное открытие → существующая загрузка), проверка свободного места ≥ остаток (`DiskFull`), store в `<target>/.qbl-store`, состояния `Queued → Connecting → Downloading ⇄ Paused / WaitingForPeers → Verifying → Exporting → Completed`, `Error{reason}`; ретраи с backoff; выбор файлов; export TryReference с санитизацией имён под ОС; восстановление при старте; прогресс/скорость/ETA в CoreEvent
+- [x] T027 [US1] Команды `src-tauri/src/commands.rs`: `share_create, share_list, share_pause, share_resume, share_stop, share_invite, share_save_invite, invite_inspect, download_start, download_list, download_pause, download_resume, download_remove, download_open_folder`
+- [x] T028 [US1] Открытие приглашений ОС: `src-tauri/tauri.conf.json` — fileAssociations `.qbl`, deep-link схема `qbl`; `src-tauri/src/main.rs` — argv первого запуска и single-instance callback → событие `app://open-invite`
+- [x] T029 [P] [US1] Стор `ui/src/lib/stores/transfers.ts` (подписка на progress/state, мердж с list)
+- [x] T030 [US1] Экран `ui/src/routes/Transfers.svelte`: список раздач и загрузок (имя, размер, прогресс, скорость ↓/↑, ETA, бейдж «Напрямую»/«Relay», статус), действия пауза/продолжить/удалить/открыть папку; кнопки «Поделиться» и «Открыть приглашение»; drag-and-drop файла/.qbl в окно; EmptyState
+- [x] T031 [US1] Диалог `ui/src/routes/ShareDialog.svelte`: выбор файла/папки, прогресс подготовки, затем «Сохранить приглашение» (.qbl) и «Скопировать ссылку»
+- [x] T032 [US1] Диалог `ui/src/routes/OpenInviteDialog.svelte`: вставка текста/файла, превью (имя, размер, дерево файлов с чекбоксами), папка назначения, предупреждение о нехватке места, «Скачать»; открывается по `app://open-invite`
+- [x] T033 [US1] Ошибки и уведомления: маппинг `AppError.code` → локализованные тосты в `ui/src/lib/errors.ts`; системное уведомление о завершении загрузки в `src-tauri/src/main.rs`
 
 **Checkpoint**: MVP — передача работает end-to-end.
 

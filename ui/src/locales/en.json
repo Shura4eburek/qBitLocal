@@ -287,8 +287,103 @@
   },
   "settings": {
     "title": "Settings",
-    "emptyTitle": "Settings screen coming soon",
-    "emptyDescription": "Speed limits, download folder, custom relay server, and tray options will arrive in the next wave."
+    "subtitle": "Interface, downloads, network limits, and relay configuration",
+    "reset": "Reset",
+    "savedToast": "Settings saved",
+    "validationErrorToast": "Please check the highlighted fields",
+    "unsavedChanges": "Unsaved changes",
+    "restartBanner": {
+      "title": "Relay/DHT changes will take effect after a restart",
+      "description": "Restart the application to apply the updated network settings.",
+      "action": "Restart",
+      "restarting": "Restarting...",
+      "restartedToast": "Application restarted"
+    },
+    "sections": {
+      "general": "General",
+      "generalDesc": "Profile, appearance, and window behavior",
+      "downloads": "Downloads",
+      "downloadsDesc": "Destination folder and swarm seeding",
+      "network": "Network",
+      "networkDesc": "Speed and connection limits, relay server, and DHT",
+      "about": "About",
+      "aboutDesc": "Application version and node identifier"
+    },
+    "general": {
+      "nicknameLabel": "Nickname",
+      "nicknamePlaceholder": "e.g. Alex",
+      "nicknameHint": "Visible to other peers in transfers and rooms (1–32 characters).",
+      "languageLabel": "Language",
+      "themeLabel": "Theme",
+      "autostartLabel": "Autostart",
+      "autostartDesc": "Automatically launch qBitLocal when you sign in.",
+      "startMinimizedLabel": "Start minimized",
+      "startMinimizedDesc": "Hide the window in the system tray on autostart.",
+      "closeToTrayLabel": "Minimize to tray on close",
+      "closeToTrayDesc": "Closing the window keeps transfers and rooms running in the background.",
+      "notificationsLabel": "Notifications",
+      "notificationsDesc": "Show system notifications for completed downloads and new messages."
+    },
+    "downloads": {
+      "dirLabel": "Download folder",
+      "dirPlaceholder": "Choose a folder to save downloaded files",
+      "browse": "Browse...",
+      "keepSeedingLabel": "Keep seeding after completion",
+      "keepSeedingDesc": "Help other peers in the swarm download faster after your download finishes."
+    },
+    "network": {
+      "downloadLimitLabel": "Download limit",
+      "uploadLimitLabel": "Upload limit",
+      "kbpsUnit": "KB/s",
+      "unlimitedToggle": "Unlimited",
+      "limitHint": "Enable Unlimited (0) to disable the speed cap.",
+      "maxConnectionsLabel": "Max connections",
+      "maxConnectionsHint": "Total concurrent connections limit (1–1000).",
+      "maxPeersPerShareLabel": "Peers per share",
+      "maxPeersPerShareHint": "Maximum active peers per share (1–64).",
+      "idleDisconnectLabel": "Idle disconnect timeout",
+      "idleDisconnectUnit": "min",
+      "idleDisconnectHint": "Close inactive connections after the specified number of minutes (1–120).",
+      "relayUrlLabel": "Custom relay URL",
+      "relayUrlPlaceholder": "https://relay.example.com",
+      "relayUrlHint": "Leave empty to use public n0 relay servers. Takes effect after restart.",
+      "dhtLabel": "Mainline DHT",
+      "dhtDesc": "Public BitTorrent DHT helps discover rooms without a relay server, but your addresses are visible on the public network.",
+      "restartNote": "Requires restart"
+    },
+    "about": {
+      "versionLabel": "Version",
+      "endpointIdLabel": "EndpointId",
+      "endpointIdHint": "Unique public identifier of your node in the P2P network.",
+      "endpointIdCopied": "EndpointId copied"
+    },
+    "errors": {
+      "nicknameEmpty": "Enter a nickname (1 to 32 characters).",
+      "nicknameTooLong": "Nickname must be at most 32 characters.",
+      "nicknameControlChars": "Nickname cannot contain control characters.",
+      "downloadDirEmpty": "Specify a download folder.",
+      "rateLimitEmpty": "Enter a speed limit in KB/s or enable Unlimited.",
+      "rateLimitNotInteger": "Enter a whole number.",
+      "rateLimitMustBePositive": "Enter a positive number (at least 1 KB/s) or enable Unlimited.",
+      "intEmpty": "This field is required.",
+      "intNotInteger": "Enter a whole number.",
+      "intOutOfRange": "Allowed range: {min} to {max}.",
+      "relayInvalidScheme": "URL must start with http:// or https://.",
+      "relayInvalidUrl": "Enter a valid http(s) URL (e.g. https://relay.example.com)."
+    }
+  },
+  "onboarding": {
+    "title": "Welcome to qBitLocal",
+    "subtitle": "Quick setup before you begin: choose your nickname and the folder for downloaded files.",
+    "nicknameLabel": "Your nickname",
+    "nicknamePlaceholder": "e.g. Alex",
+    "nicknameHint": "Visible to other peers in transfers and rooms (1–32 characters).",
+    "downloadDirLabel": "Download folder",
+    "downloadDirPlaceholder": "Choose a download folder",
+    "downloadDirHint": "You can change these settings anytime later.",
+    "browse": "Browse...",
+    "start": "Get started",
+    "starting": "Saving..."
   },
   "errors": {
     "InvalidInvite": "Invalid invite code or file",

@@ -287,8 +287,103 @@
   },
   "settings": {
     "title": "Настройки",
-    "emptyTitle": "Экран настроек в разработке",
-    "emptyDescription": "Лимиты скорости, папка загрузок, свой relay-сервер и параметры трея появятся в следующей волне."
+    "subtitle": "Параметры интерфейса, загрузок, сетевых ограничений и relay-подключения",
+    "reset": "Сбросить",
+    "savedToast": "Настройки сохранены",
+    "validationErrorToast": "Проверьте корректность введённых значений",
+    "unsavedChanges": "Есть несохранённые изменения",
+    "restartBanner": {
+      "title": "Изменения relay/DHT вступят в силу после перезапуска",
+      "description": "Перезапустите приложение, чтобы применить новые сетевые параметры.",
+      "action": "Перезапустить",
+      "restarting": "Перезапуск...",
+      "restartedToast": "Приложение перезапущено"
+    },
+    "sections": {
+      "general": "Общие",
+      "generalDesc": "Профиль, внешний вид и поведение окна",
+      "downloads": "Загрузки",
+      "downloadsDesc": "Папка сохранения и участие в раздаче роя",
+      "network": "Сеть",
+      "networkDesc": "Лимиты скорости, соединений, relay-сервер и DHT",
+      "about": "О программе",
+      "aboutDesc": "Версия приложения и идентификатор узла"
+    },
+    "general": {
+      "nicknameLabel": "Ник",
+      "nicknamePlaceholder": "Например, Alex",
+      "nicknameHint": "Виден другим участникам в передачах и комнатах (1–32 символа).",
+      "languageLabel": "Язык",
+      "themeLabel": "Тема",
+      "autostartLabel": "Автозапуск",
+      "autostartDesc": "Автоматически запускать qBitLocal при входе в систему.",
+      "startMinimizedLabel": "Запускать свёрнутым",
+      "startMinimizedDesc": "При автозапуске прятать окно в системный трей.",
+      "closeToTrayLabel": "Сворачивать в трей при закрытии",
+      "closeToTrayDesc": "Закрытие окна оставит передачи и комнаты работать в фоне.",
+      "notificationsLabel": "Уведомления",
+      "notificationsDesc": "Показывать системные уведомления о завершении загрузок и новых сообщениях."
+    },
+    "downloads": {
+      "dirLabel": "Папка загрузок",
+      "dirPlaceholder": "Выберите папку для сохранения файлов",
+      "browse": "Обзор...",
+      "keepSeedingLabel": "Продолжать раздачу после завершения",
+      "keepSeedingDesc": "После завершения загрузки помогать другим участникам роя скачивать быстрее."
+    },
+    "network": {
+      "downloadLimitLabel": "Лимит скачивания",
+      "uploadLimitLabel": "Лимит отдачи",
+      "kbpsUnit": "КБ/с",
+      "unlimitedToggle": "Без лимита",
+      "limitHint": "Включите «Без лимита» (0), чтобы убрать ограничение скорости.",
+      "maxConnectionsLabel": "Макс. соединений",
+      "maxConnectionsHint": "Общий лимит одновременных соединений (1–1000).",
+      "maxPeersPerShareLabel": "Пиров на раздачу",
+      "maxPeersPerShareHint": "Максимум активных пиров на одну раздачу (1–64).",
+      "idleDisconnectLabel": "Отключение простаивающих соединений",
+      "idleDisconnectUnit": "мин",
+      "idleDisconnectHint": "Закрывать неактивные соединения через указанное число минут (1–120).",
+      "relayUrlLabel": "Свой relay URL",
+      "relayUrlPlaceholder": "https://relay.example.com",
+      "relayUrlHint": "Пусто — использовать публичные relay-серверы n0. Вступает в силу после перезапуска.",
+      "dhtLabel": "Mainline DHT",
+      "dhtDesc": "Публичная DHT BitTorrent помогает находить комнаты без relay-сервера, но адреса видны в публичной сети.",
+      "restartNote": "После перезапуска"
+    },
+    "about": {
+      "versionLabel": "Версия",
+      "endpointIdLabel": "EndpointId",
+      "endpointIdHint": "Уникальный публичный идентификатор вашего узла в P2P-сети.",
+      "endpointIdCopied": "EndpointId скопирован"
+    },
+    "errors": {
+      "nicknameEmpty": "Введите ник (от 1 до 32 символов).",
+      "nicknameTooLong": "Ник должен быть не длиннее 32 символов.",
+      "nicknameControlChars": "Ник не может содержать управляющие символы.",
+      "downloadDirEmpty": "Укажите папку для загрузок.",
+      "rateLimitEmpty": "Укажите лимит скорости в КБ/с или включите «Без лимита».",
+      "rateLimitNotInteger": "Введите целое число.",
+      "rateLimitMustBePositive": "Укажите положительное число (от 1 КБ/с) или включите «Без лимита».",
+      "intEmpty": "Заполните это поле.",
+      "intNotInteger": "Введите целое число.",
+      "intOutOfRange": "Допустимое значение: от {min} до {max}.",
+      "relayInvalidScheme": "URL должен начинаться с http:// или https://.",
+      "relayInvalidUrl": "Введите корректный http(s) URL (например, https://relay.example.com)."
+    }
+  },
+  "onboarding": {
+    "title": "Добро пожаловать в qBitLocal",
+    "subtitle": "Быстрая настройка перед началом работы: укажите ваш ник и папку для сохранения загрузок.",
+    "nicknameLabel": "Ваш ник",
+    "nicknamePlaceholder": "Например, Alex",
+    "nicknameHint": "Отображается другим участникам в передачах и комнатах (1–32 символа).",
+    "downloadDirLabel": "Папка загрузок",
+    "downloadDirPlaceholder": "Выберите папку для загрузок",
+    "downloadDirHint": "Вы всегда сможете изменить эти параметры позже в настройках.",
+    "browse": "Обзор...",
+    "start": "Начать",
+    "starting": "Сохранение..."
   },
   "errors": {
     "InvalidInvite": "Некорректное приглашение",

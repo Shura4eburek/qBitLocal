@@ -71,7 +71,12 @@ let mockSettings: Settings = {
   language: 'ru',
   notifications: true,
   keep_seeding_after_complete: true,
+  onboarded: true,
 };
+
+// Значения сетевых параметров на момент запуска (для app_restart_required)
+let bootRelayUrl: string | null = mockSettings.relay_url;
+let bootUseDht = mockSettings.use_dht;
 
 let mockIdentity: IdentityDto = {
   endpoint_id: '7k4m2p9x3v8n2q5w1r6y0t4b8c3f9h2j5k7m1n4p6q8r2s5t7v9w',
@@ -1477,7 +1482,53 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
 
     case 'settings_set': {
       const next = (args.settings ?? args) as Partial<Settings>;
-      mockSettings = { ...mockSettings, ...next };
+      const candidate: Settings = { ...mockSettings, ...next };
+      if (candidate.relay_url !== null) {
+        let validRelay = false;
+        try {
+          const parsed = new URL(candidate.relay_url);
+          validRelay =
+            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+            parsed.hostname.length > 0 &&
+            !/\s/.test(candidate.relay_url);
+        } catch {
+          validRelay = false;
+        }
+        if (!validRelay) {
+          throw makeError('Internal', 'invalid settings: relay_url must be an http(s) URL');
+        }
+      }
+      if (
+        !Number.isInteger(candidate.max_peers_per_share) ||
+        candidate.max_peers_per_share < 1 ||
+        candidate.max_peers_per_share > 64
+      ) {
+        throw makeError('Internal', 'invalid settings: max_peers_per_share must be 1..=64');
+      }
+      if (
+        !Number.isInteger(candidate.max_connections_total) ||
+        candidate.max_connections_total < 1 ||
+        candidate.max_connections_total > 1000
+      ) {
+        throw makeError('Internal', 'invalid settings: max_connections_total must be 1..=1000');
+      }
+      if (
+        !Number.isInteger(candidate.idle_disconnect_min) ||
+        candidate.idle_disconnect_min < 1 ||
+        candidate.idle_disconnect_min > 120
+      ) {
+        throw makeError('Internal', 'invalid settings: idle_disconnect_min must be 1..=120');
+      }
+      if (
+        !Number.isInteger(candidate.download_limit_kbps) ||
+        candidate.download_limit_kbps < 0
+      ) {
+        throw makeError('Internal', 'invalid settings: download_limit_kbps must be >= 0');
+      }
+      if (!Number.isInteger(candidate.upload_limit_kbps) || candidate.upload_limit_kbps < 0) {
+        throw makeError('Internal', 'invalid settings: upload_limit_kbps must be >= 0');
+      }
+      mockSettings = candidate;
       return { ...mockSettings } as T;
     }
 
@@ -1485,7 +1536,15 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return { ...mockIdentity } as T;
 
     case 'identity_set_nickname': {
-      mockIdentity = { ...mockIdentity, nickname: String(args.nickname ?? mockIdentity.nickname) };
+      const trimmed = String(args.nickname ?? '').trim();
+      const charCount = Array.from(trimmed).length;
+      if (charCount < 1 || charCount > 32 || /[\u0000-\u001F\u007F-\u009F]/.test(trimmed)) {
+        throw makeError(
+          'Internal',
+          'invalid nickname: expected 1..=32 printable characters',
+        );
+      }
+      mockIdentity = { ...mockIdentity, nickname: trimmed };
       return { ...mockIdentity } as T;
     }
 
@@ -1494,6 +1553,15 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
 
     case 'app_pending_invite':
       return null as T;
+
+    case 'app_restart_required':
+      return (mockSettings.relay_url !== bootRelayUrl || mockSettings.use_dht !== bootUseDht) as T;
+
+    case 'app_restart': {
+      bootRelayUrl = mockSettings.relay_url;
+      bootUseDht = mockSettings.use_dht;
+      return undefined as T;
+    }
 
     default:
       throw makeError('Internal', `Mock command not implemented: ${cmd}`);

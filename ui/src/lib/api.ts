@@ -156,6 +156,8 @@ export interface Settings {
   language: LanguageCode;
   notifications: boolean;
   keep_seeding_after_complete: boolean;
+  /** First-run onboarding finished. */
+  onboarded: boolean;
 }
 
 export interface IdentityDto {
@@ -391,6 +393,15 @@ export const api = {
   /** Invite passed on the command line at first launch (.qbl / qbl://), taken once. */
   appPendingInvite(): Promise<string | null> {
     return callCommand<string | null>('app_pending_invite');
+  },
+
+  /** `relay_url`/`use_dht` changed since start: a restart applies them. */
+  appRestartRequired(): Promise<boolean> {
+    return callCommand<boolean>('app_restart_required');
+  },
+
+  appRestart(): Promise<void> {
+    return callCommand<void>('app_restart');
   },
 };
 

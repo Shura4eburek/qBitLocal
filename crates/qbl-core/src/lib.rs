@@ -108,6 +108,8 @@ pub(crate) struct DownloadRuntime {
 pub(crate) type PausedEntry = (bool, [u8; 32]);
 
 pub(crate) struct Inner {
+    /// Shares being prepared (hashed), by source path: cancelled by `cancel_share_create`.
+    pub preparing: Mutex<HashMap<PathBuf, CancellationToken>>,
     /// See [`NodeConfig::serve_partial`].
     pub serve_partial: bool,
     /// See [`NodeConfig::free_space`].
@@ -388,6 +390,7 @@ impl Node {
             rendezvous,
             serve_partial,
             free_space,
+            preparing: Mutex::new(HashMap::new()),
         });
         inner.apply_limits();
         let node = Node { inner };

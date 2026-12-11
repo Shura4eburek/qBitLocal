@@ -1,11 +1,12 @@
 # Contract: Tauri IPC (UI ↔ Rust)
 
-Все команды возвращают `Result<T, AppError>`; `AppError { code: string, message: string }` (коды: `InvalidInvite`, `NotFound`, `DiskFull`, `RoomFull`, `RoomNotFound`, `Io`, `Network`, `Internal`).
+Все команды возвращают `Result<T, AppError>`; `AppError { code: string, message: string }` (коды: `InvalidInvite`, `NotFound`, `DiskFull`, `RoomFull`, `RoomNotFound`, `Io`, `Network`, `Internal`, `Cancelled`).
 
 ## Commands
 | Команда | Вход | Выход |
 |---|---|---|
-| `share_create` | `{ path }` | `ShareDto` (state Preparing, прогресс — событиями) |
+| `share_create` | `{ path }` | `ShareDto` после хеширования; пока идёт — прогресс `transfer://progress` с id `pending:<путь>`; отмена → ошибка `Cancelled` |
+| `share_cancel_create` | `{ path }` | `bool` — отменяет хеширование раздачи из `path` |
 | `share_list` | — | `ShareDto[]` |
 | `share_pause` / `share_resume` / `share_stop` | `{ id }` | — |
 | `share_invite` | `{ id }` | `{ text }` |

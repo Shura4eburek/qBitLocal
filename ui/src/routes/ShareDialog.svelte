@@ -9,14 +9,14 @@
     RotateCcw,
   } from 'lucide-svelte';
   import { Badge, Button, Dialog, Input, Progress, toast } from '$lib/ui';
-  import { api } from '$lib/api';
+  import { api, events } from '$lib/api';
   import {
     copyTextToClipboard,
     pickFileForShare,
     pickFolderForShare,
     pickSaveInvitePath,
   } from '$lib/dialogs';
-  import { formatAppError, notifyError } from '$lib/errors';
+  import { formatAppError, isAppError, notifyError } from '$lib/errors';
   import { formatBytes } from '$lib/format';
   import { locale, t } from '$lib/i18n';
   import { transferKey, transfers, upsertShare } from '$lib/stores/transfers';
@@ -43,6 +43,10 @@
   let savingInvite = $state(false);
   let copiedRecently = $state(false);
   let errorMessage = $state<string | null>(null);
+  // Hashing progress of the share being created (`pending:<path>` progress items).
+  let pendingDone = $state(0);
+  let pendingTotal = $state(0);
+  let cancelling = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let wasOpen = false;
 
@@ -52,10 +56,49 @@
     return $transfers.find((item) => item.key === key) ?? null;
   });
 
+  const prepDone = $derived(activeShare ? activeShare.doneBytes : pendingDone);
+  const prepTotal = $derived(activeShare ? activeShare.totalBytes : pendingTotal);
+
   const preparePercent = $derived.by(() => {
-    if (!activeShare || activeShare.totalBytes <= 0) return 0;
-    return Math.min(100, Math.round((activeShare.doneBytes / activeShare.totalBytes) * 100));
+    if (prepTotal <= 0) return 0;
+    return Math.min(100, Math.round((prepDone / prepTotal) * 100));
   });
+
+  // While `share_create` runs the share has no id yet: follow its `pending:` progress.
+  $effect(() => {
+    if (phase !== 'creating') return;
+    let stop: (() => void) | null = null;
+    let disposed = false;
+    void events
+      .onTransferProgress((batch) => {
+        for (const p of batch) {
+          if (p.kind === 'share' && p.id.startsWith('pending:')) {
+            pendingDone = p.done;
+            pendingTotal = p.total;
+          }
+        }
+      })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stop = unlisten;
+      });
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  });
+
+  async function cancelCreate() {
+    if (!lastPath || cancelling) return;
+    cancelling = true;
+    try {
+      await api.shareCancelCreate({ path: lastPath });
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      cancelling = false;
+    }
+  }
 
   function resetState() {
     phase = 'pick';
@@ -66,6 +109,9 @@
     savingInvite = false;
     copiedRecently = false;
     errorMessage = null;
+    pendingDone = 0;
+    pendingTotal = 0;
+    cancelling = false;
     if (copyTimer) {
       clearTimeout(copyTimer);
       copyTimer = null;
@@ -104,6 +150,8 @@
   async function startShare(path: string) {
     lastPath = path;
     errorMessage = null;
+    pendingDone = 0;
+    pendingTotal = 0;
     phase = 'creating';
 
     try {
@@ -121,6 +169,11 @@
         phase = 'preparing';
       }
     } catch (err) {
+      if (isAppError(err) && err.code === 'Cancelled') {
+        // The user cancelled the hashing: back to choosing what to share.
+        phase = 'pick';
+        return;
+      }
       phase = 'error';
       errorMessage = formatAppError(err);
     }
@@ -244,26 +297,23 @@
     <div class="preparing-box">
       <div class="prep-head">
         <span class="prep-name">{activeShare?.name ?? lastPath ?? ''}</span>
-        {#if activeShare && activeShare.totalBytes > 0}
+        {#if prepTotal > 0}
           <span class="prep-percent tabular-nums">{preparePercent}%</span>
         {/if}
       </div>
 
       <Progress
         value={preparePercent}
-        indeterminate={!activeShare || activeShare.totalBytes <= 0 || activeShare.doneBytes <= 0}
+        indeterminate={prepTotal <= 0 || prepDone <= 0}
         tone="accent"
         label={t('shareDialog.preparingTitle')}
       />
 
       <div class="prep-meta">
         <span class="prep-hint">{t('shareDialog.preparingHint')}</span>
-        {#if activeShare && activeShare.totalBytes > 0}
+        {#if prepTotal > 0}
           <span class="prep-bytes tabular-nums">
-            {formatBytes(activeShare.doneBytes, $locale)} / {formatBytes(
-              activeShare.totalBytes,
-              $locale,
-            )}
+            {formatBytes(prepDone, $locale)} / {formatBytes(prepTotal, $locale)}
           </span>
         {/if}
       </div>
@@ -344,7 +394,12 @@
   {#snippet footer()}
     {#if phase === 'pick'}
       <Button variant="secondary" onclick={handleClose}>{t('common.cancel')}</Button>
-    {:else if phase === 'creating' || phase === 'preparing'}
+    {:else if phase === 'creating'}
+      <Button variant="secondary" onclick={handleClose}>{t('common.close')}</Button>
+      <Button variant="danger" onclick={cancelCreate} disabled={cancelling}>
+        {t('shareDialog.cancelPreparing')}
+      </Button>
+    {:else if phase === 'preparing'}
       <Button variant="secondary" onclick={handleClose}>{t('common.close')}</Button>
     {:else if phase === 'error'}
       <Button variant="secondary" onclick={() => (phase = 'pick')}>

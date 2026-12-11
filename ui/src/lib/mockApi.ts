@@ -1068,6 +1068,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return toShareDto(record) as T;
     }
 
+    case 'share_cancel_create':
+      return false as T;
+
     case 'share_pause': {
       const share = shares.get(String(args.id ?? ''));
       if (!share) throw makeError('NotFound', 'Share not found');

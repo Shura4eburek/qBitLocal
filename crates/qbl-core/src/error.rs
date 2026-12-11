@@ -18,6 +18,8 @@ pub enum CoreError {
     Network(String),
     #[error("internal: {0}")]
     Internal(String),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl CoreError {
@@ -31,6 +33,7 @@ impl CoreError {
             Self::Io(_) => "Io",
             Self::Network(_) => "Network",
             Self::Internal(_) => "Internal",
+            Self::Cancelled => "Cancelled",
         }
     }
 }

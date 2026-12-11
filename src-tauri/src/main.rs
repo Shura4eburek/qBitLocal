@@ -1,27 +1,232 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use tauri::Manager;
+mod commands;
+mod dto;
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use qbl_core::invite::InviteV1;
+use qbl_core::{CoreEvent, Node, NodeConfig, id_to_hex};
+use serde_json::json;
+use tauri::{AppHandle, Emitter, Manager, RunEvent};
 use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::broadcast::error::RecvError;
 
-fn main() -> tauri::Result<()> {
-    tracing_subscriber::fmt::init();
+pub struct AppState {
+    pub node: Node,
+    /// Invite from argv of the first launch, until the UI takes it.
+    pub pending_invite: Mutex<Option<String>>,
+}
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+/// `QBL_PROFILE` selects a separate data/config dir (two instances on one machine).
+fn profile() -> Option<String> {
+    std::env::var("QBL_PROFILE")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+}
+
+fn with_profile(dir: PathBuf, profile: Option<&str>) -> PathBuf {
+    match profile {
+        Some(p) => dir.join("profiles").join(p),
+        None => dir,
+    }
+}
+
+/// Finds an invite among command-line arguments: a `.qbl` file or a `qbl://` link.
+fn invite_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).find_map(|arg| {
+        let arg = arg.as_ref().trim();
+        if arg.to_ascii_lowercase().starts_with("qbl://") {
+            return InviteV1::decode(arg).ok().map(|i| i.encode());
+        }
+        let path = Path::new(arg);
+        let is_qbl = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("qbl"));
+        if is_qbl {
+            let contents = std::fs::read_to_string(path).ok()?;
+            return InviteV1::from_file_contents(&contents).ok().map(|i| i.encode());
+        }
+        None
+    })
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Forwards core events to the UI (contracts/ipc.md) and shows the completion notification.
+async fn forward_events(app: AppHandle, node: Node) {
+    let mut rx = node.subscribe();
+    loop {
+        let event = match rx.recv().await {
+            Ok(e) => e,
+            Err(RecvError::Lagged(n)) => {
+                tracing::debug!("ui event forwarder lagged by {n}");
+                continue;
             }
-        }))
+            Err(RecvError::Closed) => break,
+        };
+        let res = match event {
+            CoreEvent::TransferProgress(items) => app.emit("transfer://progress", items),
+            CoreEvent::TransferState { id, state, error } => {
+                if state == "Completed" {
+                    notify_completed(&app, &node, &id).await;
+                }
+                app.emit("transfer://state", json!({ "id": id, "state": state, "error": error }))
+            }
+            CoreEvent::PeersUpdate { id, peers } => {
+                app.emit("peers://update", json!({ "id": id, "peers": peers }))
+            }
+            CoreEvent::RoomEvent(v) => app.emit("room://event", v),
+            CoreEvent::RoomPresence { id, online } => {
+                app.emit("room://presence", json!({ "id": id, "online": online }))
+            }
+            CoreEvent::NetStatus {
+                online,
+                relay_url,
+                home_relay,
+                direct_addrs_count,
+            } => app.emit(
+                "net://status",
+                json!({
+                    "online": online,
+                    "relay_url": relay_url,
+                    "home_relay": home_relay,
+                    "direct_addrs_count": direct_addrs_count,
+                }),
+            ),
+        };
+        if let Err(e) = res {
+            tracing::warn!("emit to ui failed: {e}");
+        }
+    }
+}
+
+async fn notify_completed(app: &AppHandle, node: &Node, id: &str) {
+    if !node.settings().notifications {
+        return;
+    }
+    let Ok(list) = node.list_downloads().await else {
+        return;
+    };
+    let Some(rec) = list.into_iter().find(|r| id_to_hex(&r.id) == id) else {
+        return; // a share, not a download
+    };
+    let name = InviteV1::decode(&rec.invite).map_or_else(|_| id.to_string(), |i| i.name);
+    let ru = matches!(node.settings().language, qbl_core::settings::Language::Ru);
+    let title = if ru { "Загрузка завершена" } else { "Download complete" };
+    if let Err(e) = app.notification().builder().title(title).body(name).show() {
+        tracing::warn!("notification failed: {e}");
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt::init();
+    let profile = profile();
+
+    let mut builder = tauri::Builder::default();
+    // A profiled instance is a second copy for testing; it must not hand over to the first.
+    if profile.is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            show_main(app);
+            if let Some(text) = invite_from_args(&args) {
+                let _ = app.emit("app://open-invite", json!({ "text": text }));
+            }
+        }));
+    }
+
+    let app = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
-            None,
+            Some(vec!["--minimized"]),
         ))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .run(tauri::generate_context!())?;
-    Ok(())
+        .setup(move |app| {
+            let paths = app.path();
+            let data_dir = with_profile(paths.app_data_dir()?, profile.as_deref());
+            let config_dir = with_profile(paths.app_config_dir()?, profile.as_deref());
+            let node = tauri::async_runtime::block_on(Node::start(NodeConfig::new(
+                data_dir, config_dir,
+            )))
+            .map_err(|e| format!("failed to start the node: {e}"))?;
+
+            tauri::async_runtime::spawn(forward_events(app.handle().clone(), node.clone()));
+            app.manage(AppState {
+                node,
+                pending_invite: Mutex::new(invite_from_args(std::env::args())),
+            });
+
+            if let Some(window) = app.get_webview_window("main") {
+                if let Some(p) = &profile {
+                    let _ = window.set_title(&format!("qBitLocal [{p}]"));
+                }
+                if std::env::args().any(|a| a == "--minimized") {
+                    let _ = window.minimize();
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::identity_get,
+            commands::identity_set_nickname,
+            commands::settings_get,
+            commands::settings_set,
+            commands::net_status,
+            commands::app_pending_invite,
+            commands::share_create,
+            commands::share_list,
+            commands::share_pause,
+            commands::share_resume,
+            commands::share_stop,
+            commands::share_invite,
+            commands::share_save_invite,
+            commands::invite_inspect,
+            commands::download_start,
+            commands::download_list,
+            commands::download_pause,
+            commands::download_resume,
+            commands::download_remove,
+            commands::download_open_folder,
+            commands::peers_of,
+        ])
+        .build(tauri::generate_context!())
+        .expect("failed to build the app");
+
+    app.run(|app, event| {
+        if let RunEvent::Exit = event {
+            if let Some(state) = app.try_state::<AppState>() {
+                tauri::async_runtime::block_on(state.node.shutdown());
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_unrelated_args() {
+        assert_eq!(invite_from_args(["app", "--minimized", "foo.txt"]), None);
+    }
+
+    #[test]
+    fn rejects_bad_link() {
+        assert_eq!(invite_from_args(["app", "qbl://invite/garbage"]), None);
+    }
 }

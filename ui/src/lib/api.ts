@@ -66,6 +66,8 @@ export interface DownloadDto {
   error?: string | null;
   connType: ConnType;
   createdAt?: number;
+  /** Position in a provider's queue while `state === 'Queued'`. */
+  queuePos?: number | null;
 }
 
 export interface FileEntry {
@@ -282,6 +284,11 @@ export const api = {
   // Peers
   peersOf(args: { id: string }): Promise<PeerDto[]> {
     return callCommand<PeerDto[]>('peers_of', args);
+  },
+
+  /** Which share/download is open in the UI: `peers://update` comes every second for it. */
+  peersWatch(args: { id: string | null }): Promise<void> {
+    return callCommand<void>('peers_watch', args);
   },
 
   // Rooms

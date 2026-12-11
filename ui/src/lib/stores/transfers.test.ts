@@ -227,6 +227,25 @@ describe('transfers store reducers', () => {
     const updated = upsertTransferItem(list, { ...s1, state: 'Paused' });
     expect(updated.find((i) => i.id === 's1')?.state).toBe('Paused');
   });
+
+  it('preserves download queuePos while Queued and clears it on state transition', () => {
+    const queued = downloadDtoToItem(
+      makeDownload({ id: 'd-q', state: 'Queued', downloadedBytes: 0, queuePos: 3 }),
+    );
+    expect(queued.state).toBe('Queued');
+    expect(queued.queuePos).toBe(3);
+
+    const refreshed = mergeTransferLists(
+      [queued],
+      [],
+      [makeDownload({ id: 'd-q', state: 'Queued', downloadedBytes: 0, queuePos: 2 })],
+    );
+    expect(refreshed[0].queuePos).toBe(2);
+
+    const started = mergeStateEvent(refreshed, { id: 'd-q', state: 'Downloading' });
+    expect(started[0].state).toBe('Downloading');
+    expect(started[0].queuePos).toBeNull();
+  });
 });
 
 describe('fileTree & errors helpers', () => {

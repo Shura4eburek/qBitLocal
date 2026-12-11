@@ -18,7 +18,8 @@
     "retry": "Retry",
     "loading": "Loading...",
     "search": "Search",
-    "unlimited": "Unlimited"
+    "unlimited": "Unlimited",
+    "back": "Back"
   },
   "nav": {
     "transfers": "Transfers",
@@ -61,6 +62,8 @@
     "filesCount": "{count} files",
     "eta": "{eta} left",
     "uploaded": "Uploaded {size}",
+    "queuedPosition": "Queued (position {pos})",
+    "openDetails": "Open details",
     "filterAll": "All",
     "filterShares": "Shares",
     "filterDownloads": "Downloads",
@@ -87,7 +90,7 @@
     },
     "confirmStop": {
       "title": "Stop sharing?",
-      "description": "Sharing “{name}” will be permanently stopped. New peers will not be able to connect, while original files on disk remain untouched.",
+      "description": "Sharing “{name}” will be stopped. Recipients will stop seeding it to each other, while their files will remain intact.",
       "confirm": "Stop sharing"
     },
     "confirmRemove": {
@@ -95,6 +98,59 @@
       "description": "Download “{name}” will be removed from the transfer list.",
       "deleteFiles": "Also delete downloaded files from disk",
       "confirm": "Remove"
+    }
+  },
+  "shareDetail": {
+    "back": "Back to transfers",
+    "tabPeers": "Peers",
+    "recipientsTitle": "Recipients",
+    "sourcesTitle": "Sources",
+    "recipientsHint": "Connected recipients and peers waiting for a slot in queue",
+    "sourcesHint": "Original sender and swarm seeders supplying this download",
+    "stopShare": "Stop sharing",
+    "stoppedToast": "Share stopped",
+    "connNone": "None",
+    "stats": {
+      "size": "Size",
+      "files": "Files",
+      "progress": "Progress",
+      "uploaded": "Uploaded",
+      "downSpeed": "Down ↓",
+      "upSpeed": "Up ↑",
+      "eta": "ETA",
+      "targetDir": "Save folder"
+    },
+    "table": {
+      "peer": "Peer",
+      "connection": "Connection",
+      "rtt": "RTT",
+      "downRate": "Down ↓",
+      "upRate": "Up ↑",
+      "progress": "Progress",
+      "status": "Status"
+    },
+    "peerStates": {
+      "Active": "Active",
+      "Queued": "Queued",
+      "Idle": "Idle"
+    },
+    "summary": {
+      "active": "{count} active",
+      "queued": "{count} queued",
+      "idle": "{count} idle"
+    },
+    "empty": {
+      "shareTitle": "No recipients yet",
+      "shareDescription": "Share the invite link — connected recipients will appear in this table.",
+      "sharePausedDescription": "This share is paused. Resume it so recipients can connect again.",
+      "downloadTitle": "No sources yet",
+      "downloadDescription": "Once the sender or swarm seeders connect, they will appear here.",
+      "downloadCompletedDescription": "Download is complete — active connections to sources are closed."
+    },
+    "confirmStop": {
+      "title": "Stop sharing?",
+      "description": "Sharing “{name}” will be stopped. Recipients will stop seeding it to each other, while their files will remain intact.",
+      "confirm": "Stop sharing"
     }
   },
   "shareDialog": {

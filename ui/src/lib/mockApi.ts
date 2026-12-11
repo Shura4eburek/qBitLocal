@@ -6,6 +6,7 @@ import type {
   InvitePreviewDto,
   NetStatus,
   PeerDto,
+  PeersUpdateEvent,
   RoomDto,
   RoomEventDto,
   Settings,
@@ -21,6 +22,8 @@ const MiB = 1024 ** 2;
 
 const listeners = new Map<string, Set<Listener>>();
 let tickHandle: ReturnType<typeof setInterval> | null = null;
+let tickCount = 0;
+let watchedPeersId: string | null = null;
 let idSeq = 1;
 
 function makeError(code: AppError['code'], message: string): AppError {
@@ -151,6 +154,23 @@ const downloads = new Map<string, MockDownloadRecord>([
     },
   ],
   [
+    'dl-queued-backup',
+    {
+      id: 'dl-queued-backup',
+      name: 'Studio_RAW_Selects_Day2.tar',
+      totalBytes: Math.round(9.4 * GiB),
+      downloadedBytes: 0,
+      targetDir: mockSettings.download_dir,
+      state: 'Queued',
+      connType: 'Relay',
+      createdAt: nowMs() - 2 * 60_000,
+      queuePos: 2,
+      downRate: 0,
+      upRate: 0,
+      peers: 1,
+    },
+  ],
+  [
     'dl-design-kit',
     {
       id: 'dl-design-kit',
@@ -201,7 +221,193 @@ function toDownloadDto(d: MockDownloadRecord): DownloadDto {
     error: d.error,
     connType: d.connType,
     createdAt: d.createdAt,
+    queuePos: d.state === 'Queued' ? (d.queuePos ?? null) : null,
   };
+}
+
+const mockPeers = new Map<string, PeerDto[]>([
+  [
+    'share-4k-archive',
+    [
+      {
+        endpoint_id: '4f9a2c8e1b7d0e6a3c5f9b2d8a1e4c7f0b3d6a9c2e5f8b1d4a7c0e3f6b9a',
+        nickname: 'Marina',
+        conn_type: 'Direct',
+        rtt_ms: 14,
+        down_rate: 0,
+        up_rate: Math.round(19.6 * MiB),
+        progress: 0.74,
+        state: 'Active',
+      },
+      {
+        endpoint_id: '8c3e7a1d5b9f2c6e0a4d8b1f5c9e3a7d1b5f9c2e6a0d4b8f1c5e9a3d7b2c',
+        nickname: 'Dmitry',
+        conn_type: 'Relay',
+        rtt_ms: 76,
+        down_rate: 0,
+        up_rate: Math.round(8.8 * MiB),
+        progress: 0.31,
+        state: 'Active',
+      },
+      {
+        endpoint_id: '2b6d9f3a7c1e5b8d0f4a8c2e6b9d3f7a1c5e8b2d6f0a4c8e1b5d9f3a7c0e',
+        nickname: null,
+        conn_type: 'Mixed',
+        rtt_ms: 42,
+        down_rate: 0,
+        up_rate: 0,
+        progress: 0.08,
+        state: 'Queued',
+      },
+    ],
+  ],
+  [
+    'share-build-iso',
+    [
+      {
+        endpoint_id: '7d1f5a9c3e7b2d6f0a4c8e1b5d9f3a7c1e5b9d2f6a0c4e8b1d5f9a3c7e2b',
+        nickname: 'QA-Runner',
+        conn_type: 'Direct',
+        rtt_ms: 19,
+        down_rate: 0,
+        up_rate: Math.round(14.2 * MiB),
+        progress: 0.46,
+        state: 'Active',
+      },
+      {
+        endpoint_id: '0c4e8b2d6f0a4c8e1b5d9f3a7c1e5b9d2f6a0c4e8b2d6f1a5c9e3b7d1f5a',
+        nickname: null,
+        conn_type: 'Relay',
+        rtt_ms: 89,
+        down_rate: 0,
+        up_rate: Math.round(3.1 * MiB),
+        progress: 0.15,
+        state: 'Active',
+      },
+    ],
+  ],
+  [
+    'dl-game-assets',
+    [
+      {
+        endpoint_id: '9e1b5d7f3a8c2e6b0d4f9a1c5e8b3d7f2a6c0e4b8d1f5a9c3e7b2d6f0a4c',
+        nickname: 'Studio-NAS',
+        conn_type: 'Direct',
+        rtt_ms: 11,
+        down_rate: Math.round(41.5 * MiB),
+        up_rate: Math.round(4.2 * MiB),
+        progress: 1,
+        state: 'Active',
+      },
+      {
+        endpoint_id: '6a0c4e8b2d5f9a3c7e1b6d0f4a8c2e5b9d3f7a1c6e0b4d8f2a5c9e3b7d1f',
+        nickname: 'Elena',
+        conn_type: 'Mixed',
+        rtt_ms: 34,
+        down_rate: Math.round(12.7 * MiB),
+        up_rate: Math.round(3.9 * MiB),
+        progress: 0.68,
+        state: 'Active',
+      },
+      {
+        endpoint_id: '1d5f9a3c7e2b6d0f4a8c1e5b9d3f7a2c6e0b4d8f1a5c9e3b7d2f6a0c4e8b',
+        nickname: null,
+        conn_type: 'Relay',
+        rtt_ms: 118,
+        down_rate: 0,
+        up_rate: 0,
+        progress: 0.45,
+        state: 'Idle',
+      },
+    ],
+  ],
+  [
+    'dl-podcast-master',
+    [
+      {
+        endpoint_id: '5c8e2a6d0b4f8c1e5a9d3b7f0c4e8a2d6b9f3c7e1a5d9b2f6c0e4a8d2b5f',
+        nickname: 'Igor',
+        conn_type: 'Relay',
+        rtt_ms: 68,
+        down_rate: Math.round(6.8 * MiB),
+        up_rate: 0,
+        progress: 1,
+        state: 'Active',
+      },
+    ],
+  ],
+  [
+    'dl-queued-backup',
+    [
+      {
+        endpoint_id: '3a7c1e5b9d2f6a0c4e8b1d5f9a3c7e0b4d8f2a6c9e3b7d1f5a0c4e8b2d6f',
+        nickname: 'Render-Node-01',
+        conn_type: 'Relay',
+        rtt_ms: 54,
+        down_rate: 0,
+        up_rate: 0,
+        progress: 1,
+        state: 'Queued',
+      },
+    ],
+  ],
+]);
+
+function getPeersSnapshot(id: string): PeerDto[] {
+  const share = shares.get(id);
+  if (share) {
+    if (share.state !== 'Active') return [];
+    const list = mockPeers.get(id);
+    if (!list) return [];
+    return list.map((p) => ({ ...p }));
+  }
+
+  const dl = downloads.get(id);
+  if (dl) {
+    if (dl.state === 'Paused' || dl.state === 'Completed' || dl.state === 'Error') return [];
+    const list = mockPeers.get(id);
+    if (!list) return [];
+    return list.map((p) => ({ ...p }));
+  }
+
+  return [];
+}
+
+function tickMockPeers(id: string): void {
+  const list = mockPeers.get(id);
+  if (list && list.length > 0) {
+    const share = shares.get(id);
+    const dl = downloads.get(id);
+    const isActiveTransfer =
+      (share && share.state === 'Active') ||
+      (dl && (dl.state === 'Downloading' || dl.state === 'Connecting'));
+
+    if (isActiveTransfer) {
+      for (const peer of list) {
+        if (peer.rtt_ms !== null) {
+          const delta = Math.round((Math.random() - 0.5) * 6);
+          peer.rtt_ms = Math.max(4, peer.rtt_ms + delta);
+        }
+        if (peer.state === 'Active') {
+          const jitter = 0.88 + Math.random() * 0.24;
+          if (peer.up_rate > 0) {
+            peer.up_rate = Math.max(128 * 1024, Math.round(peer.up_rate * jitter));
+          }
+          if (peer.down_rate > 0) {
+            peer.down_rate = Math.max(128 * 1024, Math.round(peer.down_rate * jitter));
+          }
+          if (share && peer.progress !== null && peer.progress < 1) {
+            peer.progress = Math.min(1, Number((peer.progress + 0.008).toFixed(3)));
+          }
+        }
+      }
+    }
+  }
+
+  emit<PeersUpdateEvent>('peers://update', {
+    id,
+    peers: getPeersSnapshot(id),
+  });
 }
 
 function tickMockProgress(): void {
@@ -309,6 +515,11 @@ function tickMockProgress(): void {
   }
   if (batch.length > 0) {
     emit('transfer://progress', batch);
+  }
+
+  tickCount += 1;
+  if (tickCount % 2 === 0 && watchedPeersId !== null) {
+    tickMockPeers(watchedPeersId);
   }
 }
 
@@ -468,6 +679,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       share.state = 'Stopped';
       share.upRate = 0;
       shares.delete(id);
+      mockPeers.delete(id);
+      if (watchedPeersId === id) {
+        watchedPeersId = null;
+      }
       emit<TransferStateEvent>('transfer://state', { id, state: 'Stopped' });
       return undefined as T;
     }
@@ -536,6 +751,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       if (!dl) throw makeError('NotFound', 'Download not found');
       dl.state = 'Downloading';
       dl.error = null;
+      dl.queuePos = null;
       emit<TransferStateEvent>('transfer://state', { id: dl.id, state: 'Downloading' });
       return undefined as T;
     }
@@ -553,8 +769,16 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return undefined as T;
     }
 
-    case 'peers_of':
-      return [] as PeerDto[] as T;
+    case 'peers_of': {
+      const id = String(args.id ?? '');
+      return getPeersSnapshot(id) as T;
+    }
+
+    case 'peers_watch': {
+      const rawId = args.id;
+      watchedPeersId = typeof rawId === 'string' && rawId.length > 0 ? rawId : null;
+      return undefined as T;
+    }
 
     case 'room_list':
       return [] as RoomDto[] as T;

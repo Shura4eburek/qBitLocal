@@ -31,6 +31,7 @@ export interface TransferItem {
   createdAt: number;
   fileCount?: number;
   targetDir?: string;
+  queuePos?: number | null;
 }
 
 const SHARE_ONLY_STATES = new Set<string>(['Preparing', 'Active', 'Stopped']);
@@ -97,6 +98,7 @@ export function downloadDtoToItem(dto: DownloadDto, prev?: TransferItem): Transf
     error: dto.state === 'Error' ? (dto.error ?? prev?.error ?? null) : null,
     createdAt: dto.createdAt ?? prev?.createdAt ?? Date.now(),
     targetDir: dto.targetDir,
+    queuePos: dto.state === 'Queued' ? (dto.queuePos ?? prev?.queuePos ?? null) : null,
   };
 }
 
@@ -173,6 +175,7 @@ export function mergeProgressBatch(
       etaS: isIdle ? null : (p.eta_s ?? null),
       peers: nextState === 'Stopped' || nextState === 'Completed' ? 0 : Math.max(0, p.peers),
       error: nextState === 'Error' ? item.error : null,
+      queuePos: nextState === 'Queued' ? (item.queuePos ?? null) : null,
     };
   });
 
@@ -217,6 +220,7 @@ export function mergeStateEvent(
         ? 0
         : item.peers,
       doneBytes: nextState === 'Completed' && item.totalBytes > 0 ? item.totalBytes : item.doneBytes,
+      queuePos: nextState === 'Queued' ? (item.queuePos ?? null) : null,
     };
   });
 

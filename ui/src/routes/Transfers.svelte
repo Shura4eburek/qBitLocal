@@ -17,6 +17,7 @@
     Users,
   } from 'lucide-svelte';
   import { Badge, Button, Dialog, EmptyState, Progress, toast } from '$lib/ui';
+  import ShareDetail from './ShareDetail.svelte';
   import { api, isTauri, type ConnType } from '$lib/api';
   import { copyTextToClipboard } from '$lib/dialogs';
   import { notifyError } from '$lib/errors';
@@ -41,6 +42,7 @@
   type FilterMode = 'all' | 'share' | 'download';
 
   let filter = $state<FilterMode>('all');
+  let selectedKey = $state<string | null>(null);
   let dragging = $state(false);
   let busyKeys = $state<Set<string>>(new Set());
 
@@ -49,6 +51,16 @@
   let confirmOpen = $state(false);
   let deleteFilesChecked = $state(false);
   let confirming = $state(false);
+
+  const selectedTransfer = $derived(
+    selectedKey ? ($transfers.find((item) => item.key === selectedKey) ?? null) : null,
+  );
+
+  $effect(() => {
+    if (selectedKey && !selectedTransfer) {
+      selectedKey = null;
+    }
+  });
 
   const shareCount = $derived($transfers.filter((item) => item.kind === 'share').length);
   const downloadCount = $derived($transfers.filter((item) => item.kind === 'download').length);
@@ -94,8 +106,26 @@
   function progressTone(item: TransferItem): 'accent' | 'success' | 'warning' | 'danger' {
     if (item.state === 'Error') return 'danger';
     if (item.state === 'Completed' || item.state === 'Active') return 'success';
-    if (item.state === 'Paused' || item.state === 'WaitingForPeers') return 'warning';
+    if (
+      item.state === 'Paused' ||
+      item.state === 'WaitingForPeers' ||
+      item.state === 'Queued'
+    ) {
+      return 'warning';
+    }
     return 'accent';
+  }
+
+  function stateBadgeLabel(item: TransferItem): string {
+    if (
+      item.kind === 'download' &&
+      item.state === 'Queued' &&
+      item.queuePos != null &&
+      item.queuePos > 0
+    ) {
+      return t('transfers.queuedPosition', { pos: item.queuePos });
+    }
+    return t(`transfers.states.${item.state}`);
   }
 
   function stateBadgeVariant(
@@ -331,7 +361,10 @@
 </script>
 
 <div class="transfers-page">
-  <header class="page-header">
+  {#if selectedTransfer}
+    <ShareDetail transfer={selectedTransfer} onClose={() => (selectedKey = null)} />
+  {:else}
+    <header class="page-header">
     <div class="header-left">
       <h1 class="page-title">{t('transfers.title')}</h1>
 
@@ -420,115 +453,120 @@
           {@const pct = progressPercent(item)}
           {@const busy = busyKeys.has(item.key)}
           <li class="transfer-card">
-            <div
-              class="kind-pill kind-{item.kind} state-{item.state.toLowerCase()}"
-              title={item.kind === 'share'
-                ? t('transfers.kindShare')
-                : t('transfers.kindDownload')}
-              aria-label={item.kind === 'share'
-                ? t('transfers.kindShare')
-                : t('transfers.kindDownload')}
+            <button
+              type="button"
+              class="card-trigger"
+              aria-label={`${item.name} — ${t('transfers.openDetails')}`}
+              onclick={() => (selectedKey = item.key)}
             >
-              {#if item.kind === 'share'}
-                <ArrowUp size={15} />
-              {:else}
-                <ArrowDown size={15} />
-              {/if}
-            </div>
-
-            <div class="item-body">
-              <div class="item-top">
-                <div class="item-title-group">
-                  <span class="item-name" title={item.name}>{item.name}</span>
-                  {#if item.fileCount && item.fileCount > 1}
-                    <span class="item-files tabular-nums">
-                      {t('transfers.filesCount', { count: item.fileCount })}
-                    </span>
-                  {/if}
-                  <Badge variant={stateBadgeVariant(item.state)} size="sm">
-                    {t(`transfers.states.${item.state}`)}
-                  </Badge>
-                  {#if showConnBadge(item)}
-                    <Badge variant={connBadgeVariant(item.connType)} size="sm" dot>
-                      {connBadgeLabel(item.connType)}
-                    </Badge>
-                  {/if}
-                </div>
-
-                <div class="item-size tabular-nums">
-                  {#if item.kind === 'download' && item.state !== 'Completed'}
-                    <span>{formatBytes(item.doneBytes, $locale)}</span>
-                    <span class="sep">/</span>
-                    <span>{formatBytes(item.totalBytes, $locale)}</span>
-                    <span class="pct">({Math.round(pct)}%)</span>
-                  {:else if item.kind === 'share' && item.state === 'Preparing'}
-                    <span>{formatBytes(item.doneBytes, $locale)}</span>
-                    <span class="sep">/</span>
-                    <span>{formatBytes(item.totalBytes, $locale)}</span>
-                    <span class="pct">({Math.round(pct)}%)</span>
-                  {:else}
-                    <span>{formatBytes(item.totalBytes, $locale)}</span>
-                  {/if}
-                </div>
-              </div>
-
-              <Progress
-                value={pct}
-                indeterminate={isIndeterminate(item)}
-                size="sm"
-                tone={progressTone(item)}
-                label={item.name}
-              />
-
-              <div class="item-bottom tabular-nums">
-                {#if item.state === 'Error' && item.error}
-                  <span class="metric metric-error">
-                    <AlertCircle size={12} />
-                    <span>{item.error}</span>
-                  </span>
+              <div
+                class="kind-pill kind-{item.kind} state-{item.state.toLowerCase()}"
+                title={item.kind === 'share'
+                  ? t('transfers.kindShare')
+                  : t('transfers.kindDownload')}
+                aria-hidden="true"
+              >
+                {#if item.kind === 'share'}
+                  <ArrowUp size={15} />
                 {:else}
-                  {#if item.kind === 'download' && item.downRate > 0}
-                    <span class="metric metric-speed">
-                      <ArrowDown size={12} />
-                      {formatSpeed(item.downRate, $locale)}
-                    </span>
-                  {/if}
-
-                  {#if item.upRate > 0}
-                    <span class="metric metric-speed">
-                      <ArrowUp size={12} />
-                      {formatSpeed(item.upRate, $locale)}
-                    </span>
-                  {/if}
-
-                  {#if item.kind === 'download' && item.state === 'Downloading'}
-                    <span class="metric metric-eta">
-                      <Clock size={12} />
-                      {t('transfers.eta', { eta: formatEta(item.etaS, $locale) })}
-                    </span>
-                  {/if}
-
-                  {#if item.peers > 0}
-                    <span class="metric">
-                      <Users size={12} />
-                      {t('transfers.peersCount', { count: item.peers })}
-                    </span>
-                  {/if}
-
-                  {#if item.kind === 'share' && item.uploadedBytes > 0}
-                    <span class="metric">
-                      {t('transfers.uploaded', { size: formatBytes(item.uploadedBytes, $locale) })}
-                    </span>
-                  {/if}
-
-                  {#if item.kind === 'download' && item.targetDir && item.downRate === 0}
-                    <span class="metric metric-path mono" title={item.targetDir}>
-                      {item.targetDir}
-                    </span>
-                  {/if}
+                  <ArrowDown size={15} />
                 {/if}
               </div>
-            </div>
+
+              <div class="item-body">
+                <div class="item-top">
+                  <div class="item-title-group">
+                    <span class="item-name" title={item.name}>{item.name}</span>
+                    {#if item.fileCount && item.fileCount > 1}
+                      <span class="item-files tabular-nums">
+                        {t('transfers.filesCount', { count: item.fileCount })}
+                      </span>
+                    {/if}
+                    <Badge variant={stateBadgeVariant(item.state)} size="sm">
+                      {stateBadgeLabel(item)}
+                    </Badge>
+                    {#if showConnBadge(item)}
+                      <Badge variant={connBadgeVariant(item.connType)} size="sm" dot>
+                        {connBadgeLabel(item.connType)}
+                      </Badge>
+                    {/if}
+                  </div>
+
+                  <div class="item-size tabular-nums">
+                    {#if item.kind === 'download' && item.state !== 'Completed'}
+                      <span>{formatBytes(item.doneBytes, $locale)}</span>
+                      <span class="sep">/</span>
+                      <span>{formatBytes(item.totalBytes, $locale)}</span>
+                      <span class="pct">({Math.round(pct)}%)</span>
+                    {:else if item.kind === 'share' && item.state === 'Preparing'}
+                      <span>{formatBytes(item.doneBytes, $locale)}</span>
+                      <span class="sep">/</span>
+                      <span>{formatBytes(item.totalBytes, $locale)}</span>
+                      <span class="pct">({Math.round(pct)}%)</span>
+                    {:else}
+                      <span>{formatBytes(item.totalBytes, $locale)}</span>
+                    {/if}
+                  </div>
+                </div>
+
+                <Progress
+                  value={pct}
+                  indeterminate={isIndeterminate(item)}
+                  size="sm"
+                  tone={progressTone(item)}
+                  label={item.name}
+                />
+
+                <div class="item-bottom tabular-nums">
+                  {#if item.state === 'Error' && item.error}
+                    <span class="metric metric-error">
+                      <AlertCircle size={12} />
+                      <span>{item.error}</span>
+                    </span>
+                  {:else}
+                    {#if item.kind === 'download' && item.downRate > 0}
+                      <span class="metric metric-speed">
+                        <ArrowDown size={12} />
+                        {formatSpeed(item.downRate, $locale)}
+                      </span>
+                    {/if}
+
+                    {#if item.upRate > 0}
+                      <span class="metric metric-speed">
+                        <ArrowUp size={12} />
+                        {formatSpeed(item.upRate, $locale)}
+                      </span>
+                    {/if}
+
+                    {#if item.kind === 'download' && item.state === 'Downloading'}
+                      <span class="metric metric-eta">
+                        <Clock size={12} />
+                        {t('transfers.eta', { eta: formatEta(item.etaS, $locale) })}
+                      </span>
+                    {/if}
+
+                    {#if item.peers > 0}
+                      <span class="metric">
+                        <Users size={12} />
+                        {t('transfers.peersCount', { count: item.peers })}
+                      </span>
+                    {/if}
+
+                    {#if item.kind === 'share' && item.uploadedBytes > 0}
+                      <span class="metric">
+                        {t('transfers.uploaded', { size: formatBytes(item.uploadedBytes, $locale) })}
+                      </span>
+                    {/if}
+
+                    {#if item.kind === 'download' && item.targetDir && item.downRate === 0}
+                      <span class="metric metric-path mono" title={item.targetDir}>
+                        {item.targetDir}
+                      </span>
+                    {/if}
+                  {/if}
+                </div>
+              </div>
+            </button>
 
             <div class="item-actions">
               {#if canCopyInvite(item)}
@@ -602,6 +640,7 @@
       </ul>
     {/if}
   </div>
+  {/if}
 
   {#if dragging}
     <div class="drop-overlay" aria-live="polite">
@@ -771,6 +810,17 @@
 
   .transfer-card:hover {
     border-color: var(--color-border-strong);
+    background-color: var(--color-surface-elevated);
+  }
+
+  .card-trigger {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    text-align: left;
+    border-radius: var(--radius-md);
   }
 
   .kind-pill {
@@ -798,6 +848,12 @@
   .kind-pill.kind-share.state-preparing {
     background-color: var(--color-accent-subtle);
     color: var(--color-accent);
+  }
+
+  .kind-pill.kind-download.state-queued,
+  .kind-pill.kind-download.state-waitingforpeers {
+    background-color: var(--color-warning-subtle);
+    color: var(--color-warning);
   }
 
   .kind-pill.state-error {

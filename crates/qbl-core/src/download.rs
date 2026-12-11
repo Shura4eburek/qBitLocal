@@ -38,7 +38,9 @@ use crate::{
     id_to_hex, ierr, now_secs,
 };
 
-const META_TIMEOUT: Duration = Duration::from_secs(20);
+/// The metadata download (file list and the last chunk of every file, for sizes) is
+/// given up only when nothing arrives for this long: for ~100k files it is hundreds of MB.
+const META_IDLE: Duration = Duration::from_secs(30);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// How often a queued receiver asks the providers again.
@@ -161,13 +163,125 @@ pub(crate) fn plan_export(base: &Path, names: &[&str]) -> Result<Vec<PathBuf>> {
 // Fetching metadata
 // ---------------------------------------------------------------------------------------
 
-/// Root, meta blob and the last chunk (= verified size) of every file.
+/// Root and meta blob: the file list. Sizes are fetched separately (`fetch_sizes`).
 fn meta_request(root: Hash) -> GetRequest {
     GetRequest::builder()
         .root(ChunkRanges::all())
         .offset(1, ChunkRanges::all())
+        .build(root)
+}
+
+/// Tag of the blob with the verified file sizes (little-endian u64 each), one per store.
+const SIZES_TAG: &str = "qbl-sizes";
+
+async fn stored_sizes(store: &BlobStore) -> std::result::Result<Option<Vec<u64>>, String> {
+    let Some(tag) = store.tags().get(SIZES_TAG).await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let bytes = store.blobs().get_bytes(tag.hash).await.map_err(|e| e.to_string())?;
+    Ok(Some(
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect(),
+    ))
+}
+
+async fn store_sizes(store: &BlobStore, sizes: &[u64]) -> std::result::Result<(), String> {
+    let bytes: Vec<u8> = sizes.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let tag = store.add_bytes(bytes).await.map_err(|e| e.to_string())?;
+    store
+        .tags()
+        .set(SIZES_TAG, tag.hash_and_format())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// File list and sizes are both here.
+async fn meta_is_local(store: &BlobStore, root: Hash) -> std::result::Result<bool, String> {
+    let list = store
+        .remote()
+        .local_for_request(meta_request(root))
+        .await
+        .map_err(|e| e.to_string())?
+        .is_complete();
+    Ok(list && stored_sizes(store).await?.is_some())
+}
+
+/// Verified size of every file: the last chunk of each one, read from the stream and not
+/// stored. Storing it would write at the end of an empty file, and NTFS fills everything
+/// before that offset with zeros first (minutes for a share of hundreds of GB).
+async fn fetch_sizes(
+    endpoint: &Endpoint,
+    root: Hash,
+    hashes: &[Hash],
+    providers: &[EndpointId],
+) -> std::result::Result<Vec<u64>, String> {
+    let mut last = String::from("no providers");
+    for peer in providers {
+        match fetch_sizes_from(endpoint, *peer, root, hashes).await {
+            Ok(sizes) => return Ok(sizes),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn idle<T, E: std::fmt::Display>(
+    f: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, String> {
+    match tokio::time::timeout(META_IDLE, f).await {
+        Err(_) => Err("timeout".into()),
+        Ok(r) => r.map_err(|e| e.to_string()),
+    }
+}
+
+async fn fetch_sizes_from(
+    endpoint: &Endpoint,
+    peer: EndpointId,
+    root: Hash,
+    hashes: &[Hash],
+) -> std::result::Result<Vec<u64>, String> {
+    use iroh_blobs::get::fsm::{self, ConnectedNext, EndBlobNext};
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = idle(endpoint.connect(peer, iroh_blobs::ALPN)).await?;
+    // Offset 1 is the meta blob, files start at offset 2.
+    let req = GetRequest::builder()
         .offset(2, ChunkRanges::last_chunk())
-        .build_open(root)
+        .build_open(root);
+    let result = async {
+        let connected = idle(fsm::start(conn.clone(), req, Default::default()).next()).await?;
+        let mut child = match idle(connected.next()).await? {
+            ConnectedNext::StartChild(c) => c,
+            _ => return Err("unexpected response".to_string()),
+        };
+        let mut sizes = Vec::with_capacity(hashes.len());
+        loop {
+            let i = (child.offset() as usize).checked_sub(2).ok_or("unexpected offset")?;
+            if i != sizes.len() || i >= hashes.len() {
+                return Err("unexpected offset".into());
+            }
+            let (content, size) = idle(child.next(hashes[i]).next()).await?;
+            // Draining verifies the last chunk, which proves the size.
+            let end = idle(content.drain()).await?;
+            sizes.push(size);
+            if sizes.len() == hashes.len() {
+                break;
+            }
+            child = match end.next() {
+                EndBlobNext::MoreChildren(c) => c,
+                EndBlobNext::Closing(_) => return Err("incomplete".into()),
+            };
+        }
+        Ok(sizes)
+    }
+    .await;
+    conn.close(0u32.into(), b"done");
+    result
 }
 
 /// What to download: everything, or the selected files plus the collection itself.
@@ -244,28 +358,55 @@ async fn pull_meta(
         .local_for_request(req.clone())
         .await
         .map_err(|e| e.to_string())?;
-    if local.is_complete() {
-        return Ok(());
+    if !local.is_complete() {
+        let mut stream = store
+            .downloader(endpoint)
+            .download(req.clone(), Shuffled::new(providers.to_vec()))
+            .stream()
+            .await
+            .map_err(|e| e.to_string())?;
+        loop {
+            match tokio::time::timeout(META_IDLE, stream.next()).await {
+                Err(_) => return Err("timeout".into()),
+                Ok(None) => break,
+                Ok(Some(DownloadProgressItem::Error(e))) => return Err(e.to_string()),
+                Ok(Some(DownloadProgressItem::DownloadError)) => {
+                    return Err("download failed".into());
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+        let local = store
+            .remote()
+            .local_for_request(req)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !local.is_complete() {
+            return Err("incomplete".into());
+        }
     }
-    store
-        .downloader(endpoint)
-        .download(req, Shuffled::new(providers.to_vec()))
-        .await
-        .map_err(|e| e.to_string())
+    if stored_sizes(store).await?.is_none() {
+        let collection = Collection::load(root, store).await.map_err(|e| e.to_string())?;
+        let hashes: Vec<Hash> = collection.iter().map(|(_, h)| *h).collect();
+        let sizes = fetch_sizes(endpoint, root, &hashes, providers).await?;
+        store_sizes(store, &sizes).await?;
+    }
+    Ok(())
 }
 
 async fn load_files(store: &BlobStore, root: Hash) -> Result<Vec<FileMeta>> {
     let collection = Collection::load(root, store)
         .await
         .map_err(|e| CoreError::InvalidInvite(format!("not a collection: {e}")))?;
+    let sizes = stored_sizes(store)
+        .await
+        .map_err(CoreError::Internal)?
+        .ok_or_else(|| CoreError::Internal("file sizes are missing".into()))?;
+    if sizes.len() != collection.len() {
+        return Err(CoreError::Internal("file sizes do not match the list".into()));
+    }
     let mut out = Vec::with_capacity(collection.len());
-    for (name, hash) in collection.iter() {
-        let size = store
-            .blobs()
-            .observe(*hash)
-            .await
-            .map_err(ierr)?
-            .size();
+    for ((name, hash), size) in collection.iter().zip(sizes) {
         out.push(FileMeta {
             name: name.clone(),
             hash: *hash,
@@ -654,12 +795,7 @@ impl Ctx {
         // 1. Collection and sizes.
         self.set_state(DownloadState::Connecting).await?;
         let files = loop {
-            let meta_local = store
-                .remote()
-                .local_for_request(meta_request(root))
-                .await
-                .map_err(ierr)?
-                .is_complete();
+            let meta_local = meta_is_local(store, root).await.map_err(CoreError::Internal)?;
             let pick = if meta_local {
                 Pick::Ready(Vec::new())
             } else {
@@ -671,12 +807,11 @@ impl Ctx {
             if let Pick::Ready(ready) = &pick {
                 let pulled = tokio::select! {
                     _ = self.cancel.cancelled() => return Ok(Outcome::Stopped),
-                    r = tokio::time::timeout(META_TIMEOUT, pull_meta(store, endpoint, root, ready)) => r,
+                    r = pull_meta(store, endpoint, root, ready) => r,
                 };
                 match pulled {
-                    Ok(Ok(())) => break load_files(store, root).await?,
-                    Ok(Err(e)) => tracing::debug!("metadata: {e}"),
-                    Err(_) => tracing::debug!("metadata: timeout"),
+                    Ok(()) => break load_files(store, root).await?,
+                    Err(e) => tracing::debug!("metadata: {e}"),
                 }
             }
             if !self.wait_for_slot(&pick, &mut backoff, 0, 0).await? {

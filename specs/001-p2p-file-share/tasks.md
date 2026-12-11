@@ -145,13 +145,13 @@ description: "Task list for qBitLocal — P2P-обмен файлами и по�
 
 ## Phase 7: Polish
 
-- [ ] T059 [P] Иконки приложения `src-tauri/icons/` (`npx tauri icon` из исходного SVG `src-tauri/icons/source.svg`) и иконка файла .qbl
-- [ ] T060 Бандл `src-tauri/tauri.conf.json`: NSIS `installMode: currentUser`, `webviewInstallMode: embedBootstrapper`, языки установщика ru/en, productName qBitLocal, версия 0.1.0
-- [ ] T061 [P] Edge cases: сон/пробуждение (переподключение по `net://status`), имена с недопустимыми для Windows символами, папки с тысячами файлов (виртуализация списка в `ui/src/routes/OpenInviteDialog.svelte`), файлы > 4 ГБ
-- [ ] T062 [P] Логи: `tracing` в файл `<data>/logs/` с ротацией (`src-tauri/src/main.rs`), без содержимого сообщений и ключей
-- [ ] T063 [P] `README.md`: что это, установка, как передать файл, комнаты, свой relay, про Mainline DHT и правовую оговорку
-- [ ] T064 Проверки: `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, `npm --prefix ui run check`, `npm --prefix ui run test`
-- [ ] T065 Локальная сборка `npm run tauri build` → установщик NSIS; прогон сценариев `specs/001-p2p-file-share/quickstart.md` с двумя профилями
+- [x] T059 [P] Иконки приложения `src-tauri/icons/` (`npx tauri icon` из исходного SVG `src-tauri/icons/source.svg`) и иконка файла .qbl
+- [x] T060 Бандл `src-tauri/tauri.conf.json`: NSIS `installMode: currentUser`, `webviewInstallMode: embedBootstrapper`, языки установщика ru/en, productName qBitLocal, версия 0.1.0
+- [x] T061 [P] Edge cases: сон/пробуждение (переподключение по `net://status`), имена с недопустимыми для Windows символами, папки с тысячами файлов (виртуализация списка в `ui/src/routes/OpenInviteDialog.svelte`), файлы > 4 ГБ
+- [x] T062 [P] Логи: `tracing` в файл `<data>/logs/` с ротацией (`src-tauri/src/main.rs`), без содержимого сообщений и ключей
+- [x] T063 [P] `README.md`: что это, установка, как передать файл, комнаты, свой relay, про Mainline DHT и правовую оговорку
+- [x] T064 Проверки: `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, `npm --prefix ui run check`, `npm --prefix ui run test`
+- [x] T065 Локальная сборка `npm run tauri build` → установщик NSIS; прогон сценариев `specs/001-p2p-file-share/quickstart.md` с двумя профилями
 
 ---
 

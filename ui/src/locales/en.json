@@ -192,10 +192,98 @@
   "rooms": {
     "title": "Rooms",
     "create": "Create room",
-    "join": "Join room",
+    "join": "Join persistent room",
+    "joinShort": "Join room",
     "onlineCount": "{count} online",
-    "emptyTitle": "Persistent rooms coming soon",
-    "emptyDescription": "Create persistent rooms by ID with group chat and shared file lists."
+    "memberLimitCount": "{online} / {limit} online",
+    "limitBadge": "up to {limit}",
+    "unreadBadge": "{count} unread",
+    "openRoom": "Open room",
+    "copyId": "Copy ID",
+    "idCopied": "Room ID copied",
+    "emptyTitle": "No rooms yet",
+    "emptyDescription": "Create a persistent room to chat and share files with friends, or join an existing one by ID.",
+    "createDialog": {
+      "title": "Create room",
+      "description": "A persistent room works directly between members with no central server.",
+      "nameLabel": "Room name",
+      "namePlaceholder": "e.g. Studio Footage",
+      "nameHint": "1 to 64 characters.",
+      "nameError": "Enter a name between 1 and 64 characters.",
+      "limitLabel": "Member limit",
+      "limitHint": "2 to 50 members (default 20).",
+      "limitError": "Enter a number between 2 and 50.",
+      "submit": "Create",
+      "createdTitle": "Room created",
+      "createdDescription": "Share this ID with friends so they can join the room.",
+      "roomIdLabel": "Room ID",
+      "openCreated": "Open room"
+    },
+    "joinDialog": {
+      "title": "Join persistent room",
+      "description": "Enter the room ID shared by another member.",
+      "idLabel": "Room ID",
+      "idPlaceholder": "qbl-xxxxxx-xxxxxx-xxxxxx-xxxxxx",
+      "idHint": "Hyphens, spaces, and letter case are ignored.",
+      "idEmptyError": "Enter a room ID.",
+      "submit": "Join",
+      "joinedToast": "Joined room “{name}”"
+    },
+    "view": {
+      "back": "Back to rooms",
+      "tabChat": "Chat",
+      "tabFiles": "Files",
+      "onlineTitle": "Online",
+      "onlineEmpty": "Nobody online",
+      "youBadge": "You",
+      "toggleOnline": "Online members",
+      "leave": "Leave room",
+      "leftToast": "Left room “{name}”",
+      "confirmLeave": {
+        "title": "Leave room?",
+        "description": "You will leave “{name}” and stop receiving messages and files. You can rejoin later using the room ID.",
+        "confirm": "Leave room"
+      },
+      "chat": {
+        "emptyTitle": "No messages yet",
+        "emptyDescription": "Send the first message or share a file in the Files tab.",
+        "loadingOlder": "Loading older messages...",
+        "loadOlder": "Load older messages",
+        "historyStart": "Beginning of room history",
+        "scrollToBottom": "Jump to latest",
+        "inputPlaceholder": "Write a message...",
+        "inputHint": "Enter to send · Shift+Enter for new line",
+        "send": "Send",
+        "tooLong": "Maximum 4000 characters",
+        "today": "Today",
+        "yesterday": "Yesterday"
+      },
+      "system": {
+        "join": "{name} joined the room",
+        "leave": "{name} left the room",
+        "meta": "{name} updated room: “{roomName}” (up to {limit} members)",
+        "fileShared": "{name} shared “{fileName}” ({size})",
+        "fileRemoved": "{name} removed a file from the room"
+      },
+      "files": {
+        "shareFile": "Share file",
+        "shareFolder": "Share folder",
+        "emptyTitle": "No files in this room yet",
+        "emptyDescription": "Share a file or folder so members can download it directly via P2P.",
+        "download": "Download",
+        "downloading": "Downloading",
+        "downloadingPct": "Downloading ({pct}%)",
+        "downloaded": "Downloaded",
+        "sharedToast": "Shared “{name}” to room",
+        "downloadStartedToast": "Download “{name}” started",
+        "removedToast": "Removed “{name}” from room",
+        "confirmRemove": {
+          "title": "Remove file from room?",
+          "description": "“{name}” will be removed from the room's file list. The original file on your disk will remain untouched.",
+          "confirm": "Remove"
+        }
+      }
+    }
   },
   "settings": {
     "title": "Settings",

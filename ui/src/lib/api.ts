@@ -106,14 +106,37 @@ export interface RoomDto {
   online_count: number;
 }
 
+export type RoomEventBody =
+  | { type: 'Chat'; text: string }
+  | { type: 'FileShared'; root_hash: string; name: string; size: number; file_count: number }
+  | { type: 'FileRemoved'; root_hash: string }
+  | { type: 'Meta'; name: string; member_limit: number }
+  | { type: 'Join'; nickname: string }
+  | { type: 'Leave' };
+
 export interface RoomEventDto {
+  /** Opaque cursor: unique, ordered; pass to `roomMessages({ before })`. */
   id: string;
   room: string;
   author: string;
-  author_nickname?: string;
+  author_nickname?: string | null;
   lamport: number;
   wall_time: number;
-  body: Record<string, unknown>;
+  mine: boolean;
+  body: RoomEventBody;
+}
+
+export interface RoomFileDto {
+  root_hash: string;
+  name: string;
+  size: number;
+  file_count: number;
+  author: string;
+  author_nickname?: string | null;
+  wall_time: number;
+  mine: boolean;
+  /** Set when the file is already being downloaded (= DownloadDto.id). */
+  download_id?: string | null;
 }
 
 /** Matches crates/qbl-core/src/settings.rs (snake_case serde). */
@@ -326,6 +349,22 @@ export const api = {
     targetDir?: string;
   }): Promise<DownloadDto> {
     return callCommand<DownloadDto>('room_download_file', args);
+  },
+
+  roomRemoveFile(args: { id: string; rootHash: string }): Promise<RoomEventDto> {
+    return callCommand<RoomEventDto>('room_remove_file', args);
+  },
+
+  roomFiles(args: { id: string }): Promise<RoomFileDto[]> {
+    return callCommand<RoomFileDto[]>('room_files', args);
+  },
+
+  roomPresence(args: { id: string }): Promise<OnlinePeerDto[]> {
+    return callCommand<OnlinePeerDto[]>('room_presence', args);
+  },
+
+  roomMarkRead(args: { id: string }): Promise<void> {
+    return callCommand<void>('room_mark_read', args);
   },
 
   // Settings, Identity, Network

@@ -1,15 +1,17 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { MessageSquare, Settings } from 'lucide-svelte';
+  import { Settings } from 'lucide-svelte';
   import { EmptyState, Toast } from '$lib/ui';
   import Sidebar, { type AppRoute } from '$lib/Sidebar.svelte';
   import Transfers from './routes/Transfers.svelte';
+  import Rooms from './routes/Rooms.svelte';
   import ShareDialog from './routes/ShareDialog.svelte';
   import OpenInviteDialog from './routes/OpenInviteDialog.svelte';
   import Showcase from './routes/Showcase.svelte';
   import { api, events, type UnlistenFn } from '$lib/api';
   import { t } from '$lib/i18n';
   import { initNetStore } from '$lib/stores/net';
+  import { initRoomsStore } from '$lib/stores/rooms';
   import { applyThemeToDocument, initSettingsStore, settings } from '$lib/stores/settings';
   import { initTransfersStore } from '$lib/stores/transfers';
 
@@ -57,6 +59,14 @@
       }
     });
 
+    void initRoomsStore().then((unlisten) => {
+      if (destroyed) {
+        unlisten();
+      } else {
+        cleanups.push(unlisten);
+      }
+    });
+
     void events
       .onOpenInvite(({ text }) => {
         activeRoute = 'transfers';
@@ -94,13 +104,7 @@
     {#if activeRoute === 'transfers'}
       <Transfers onOpenShare={openShareDialog} onOpenInvite={openInviteDialog} />
     {:else if activeRoute === 'rooms'}
-      <div class="placeholder-page">
-        <EmptyState title={t('rooms.emptyTitle')} description={t('rooms.emptyDescription')}>
-          {#snippet icon()}
-            <MessageSquare size={22} />
-          {/snippet}
-        </EmptyState>
-      </div>
+      <Rooms />
     {:else if activeRoute === 'settings'}
       <div class="placeholder-page">
         <EmptyState title={t('settings.emptyTitle')} description={t('settings.emptyDescription')}>

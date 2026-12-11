@@ -10,6 +10,7 @@
   } from 'lucide-svelte';
   import { t } from '$lib/i18n';
   import { netStatus } from '$lib/stores/net';
+  import { totalUnreadRooms } from '$lib/stores/rooms';
   import { activeTransferCount } from '$lib/stores/transfers';
 
   export type AppRoute = 'transfers' | 'rooms' | 'settings' | 'showcase';
@@ -95,6 +96,9 @@
         <MessageSquare size={16} />
       </span>
       <span class="nav-label">{t('nav.rooms')}</span>
+      {#if $totalUnreadRooms > 0}
+        <span class="nav-count tabular-nums">{$totalUnreadRooms}</span>
+      {/if}
     </button>
 
     <button

@@ -5,10 +5,12 @@ import type {
   IdentityDto,
   InvitePreviewDto,
   NetStatus,
+  OnlinePeerDto,
   PeerDto,
   PeersUpdateEvent,
   RoomDto,
   RoomEventDto,
+  RoomFileDto,
   Settings,
   ShareDto,
   TransferProgressItem,
@@ -187,6 +189,367 @@ const downloads = new Map<string, MockDownloadRecord>([
     },
   ],
 ]);
+
+function nowSec(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+interface MockRoomRecord {
+  id: string;
+  id_text: string;
+  name: string;
+  member_limit: number;
+  unread_count: number;
+  online: OnlinePeerDto[];
+  events: RoomEventDto[];
+  files: RoomFileDto[];
+  nextLamport: number;
+}
+
+const PEER_MARINA: OnlinePeerDto = {
+  endpoint_id: '4f9a2c8e1b7d0e6a3c5f9b2d8a1e4c7f0b3d6a9c2e5f8b1d4a7c0e3f6b9a',
+  nickname: 'Marina',
+};
+const PEER_DMITRY: OnlinePeerDto = {
+  endpoint_id: '8c3e7a1d5b9f2c6e0a4d8b1f5c9e3a7d1b5f9c2e6a0d4b8f1c5e9a3d7b2c',
+  nickname: 'Dmitry',
+};
+const PEER_IGOR: OnlinePeerDto = {
+  endpoint_id: '5c8e2a6d0b4f8c1e5a9d3b7f0c4e8a2d6b9f3c7e1a5d9b2f6c0e4a8d2b5f',
+  nickname: 'Igor',
+};
+const PEER_ELENA: OnlinePeerDto = {
+  endpoint_id: '6a0c4e8b2d5f9a3c7e1b6d0f4a8c2e5b9d3f7a1c6e0b4d8f2a5c9e3b7d1f',
+  nickname: 'Elena',
+};
+
+function makeEventId(roomId: string, seq: number): string {
+  return `${roomId}-ev-${String(seq).padStart(6, '0')}`;
+}
+
+function buildStudioRoom(): MockRoomRecord {
+  const roomId = 'room-friends-studio';
+  const baseTime = nowSec() - 36 * 3600;
+  const events: RoomEventDto[] = [];
+  let seq = 0;
+
+  const pushEvent = (
+    author: OnlinePeerDto,
+    mine: boolean,
+    offsetSec: number,
+    body: RoomEventDto['body'],
+  ): RoomEventDto => {
+    seq += 1;
+    const ev: RoomEventDto = {
+      id: makeEventId(roomId, seq),
+      room: roomId,
+      author: author.endpoint_id,
+      author_nickname: author.nickname,
+      lamport: seq,
+      wall_time: baseTime + offsetSec,
+      mine,
+      body,
+    };
+    events.push(ev);
+    return ev;
+  };
+
+  const me: OnlinePeerDto = {
+    endpoint_id: mockIdentity.endpoint_id,
+    nickname: mockIdentity.nickname,
+  };
+
+  pushEvent(me, true, 0, { type: 'Meta', name: 'Монтаж и исходники', member_limit: 20 });
+  pushEvent(me, true, 5, { type: 'Join', nickname: me.nickname });
+  pushEvent(PEER_MARINA, false, 180, { type: 'Join', nickname: PEER_MARINA.nickname });
+  pushEvent(PEER_DMITRY, false, 420, { type: 'Join', nickname: PEER_DMITRY.nickname });
+  pushEvent(PEER_ELENA, false, 700, { type: 'Join', nickname: PEER_ELENA.nickname });
+
+  const script: Array<{ who: OnlinePeerDto; mine: boolean; text: string }> = [
+    { who: PEER_MARINA, mine: false, text: 'Привет! Комната поднялась, пинг напрямую 14 мс.' },
+    { who: me, mine: true, text: 'Отлично, теперь не нужно заливать 15 ГБ в облако ради пары клипов.' },
+    { who: PEER_DMITRY, mine: false, text: 'Я закинул гайдлайны и шрифты, сейчас проверю архив.' },
+    { who: PEER_ELENA, mine: false, text: 'А история подтянется, если я выйду на пару часов?' },
+    { who: me, mine: true, text: 'Да, синхронизация сама догонит пропущенные события у тех, кто в сети.' },
+    { who: PEER_MARINA, mine: false, text: 'Проверяю звук на 4-й сцене — чуть подрезала шум на фоне.' },
+    { who: PEER_DMITRY, mine: false, text: 'Супер, можно оставить -14 LUFS для превью.' },
+    { who: me, mine: true, text: 'Загружу пакет LUT чуть позже, как дособеру экспорт.' },
+    { who: PEER_MARINA, mine: false, text: 'У кого-нибудь осталась исходная дорожка диктора из дубля 2?' },
+    { who: PEER_ELENA, mine: false, text: 'У меня есть, вечером выложу прямо сюда.' },
+    { who: PEER_DMITRY, mine: false, text: 'Кстати, скорость через локальный роутер почти гигабит.' },
+    { who: me, mine: true, text: 'QUIC напрямую хорошо держит канал, без просадок.' },
+    { who: PEER_MARINA, mine: false, text: 'Закончила цветокор первой части, перехожу ко второй.' },
+    { who: PEER_DMITRY, mine: false, text: 'Отлично, логотип в интро оставляем светлым?' },
+    { who: me, mine: true, text: 'Да, на тёмном фоне смотрится чище.' },
+    { who: PEER_MARINA, mine: false, text: 'Добавила титры в конце и проверила тайминги.' },
+    { who: PEER_ELENA, mine: false, text: 'Посмотрела превью — переходы между планами супер плавные.' },
+    { who: PEER_DMITRY, mine: false, text: 'Только на 02:14 чуть подправить отступ подписи.' },
+    { who: PEER_MARINA, mine: false, text: 'Поправила! Перерендериваю финальный кусок.' },
+    { who: me, mine: true, text: 'Спасибо, как будет готово — кидай в файлы комнаты.' },
+    { who: PEER_DMITRY, mine: false, text: 'Ребят, я переименовал папки по датам, чтобы не путаться.' },
+    { who: me, mine: true, text: 'Поддерживаю, YYYY-MM-DD самый удобный формат.' },
+    { who: PEER_MARINA, mine: false, text: 'У меня рендер на 65%, осталось минут пять.' },
+    { who: PEER_ELENA, mine: false, text: 'Ок, я пока отойду на созвон, вернусь позже.' },
+    { who: PEER_DMITRY, mine: false, text: 'Не забудь потом глянуть финальные обложки.' },
+    { who: me, mine: true, text: 'Я уже выложил пакет LUT, забирайте кто красит.' },
+    { who: PEER_MARINA, mine: false, text: 'Забрала LUT, Rec709_Film идеально лёг на кадры с Sony.' },
+    { who: PEER_DMITRY, mine: false, text: 'Ага, кожа выглядит естественно.' },
+    { who: me, mine: true, text: 'Если нужен вариант под S-Log3 — могу докинуть отдельным файлом.' },
+    { who: PEER_MARINA, mine: false, text: 'Да, пригодится для бэкстейджа!' },
+    { who: PEER_DMITRY, mine: false, text: 'Проверяю контрольные суммы — всё совпало до байта.' },
+    { who: me, mine: true, text: 'BLAKE3 проверяет чанки на лету, так что битых файлов не будет.' },
+    { who: PEER_MARINA, mine: false, text: 'Готово! Выкладываю финальную сборку v4.' },
+    { who: PEER_DMITRY, mine: false, text: 'Вижу файл в списке, ставлю на скачивание.' },
+    { who: me, mine: true, text: 'Подожду пару минут и тоже заберу, заодно помогу раздавать.' },
+    { who: PEER_MARINA, mine: false, text: 'Классно, втроём вообще мгновенно разойдётся.' },
+    { who: PEER_DMITRY, mine: false, text: 'У меня уже 40%, тянет 50 МБ/с.' },
+    { who: me, mine: true, text: 'Круто! После проверки закроем задачу по этому ролику.' },
+    { who: PEER_MARINA, mine: false, text: 'Если что, я в сети до вечера.' },
+    { who: PEER_DMITRY, mine: false, text: 'Глянь потом 03:40 — там переход идеальный получился.' },
+    { who: PEER_MARINA, mine: false, text: 'Кстати, на завтра нужен ещё тизер на 15 секунд.' },
+    { who: PEER_DMITRY, mine: false, text: 'Скину раскадровку утром сюда же.' },
+  ];
+
+  const brandHash = 'b3-brand-guidelines-2026';
+  const lutsHash = 'b3-studio-luts-pack';
+  const editV4Hash = 'b3-final-edit-v4-prores';
+
+  let offset = 1200;
+  script.forEach((item, idx) => {
+    offset += 2400 + (idx % 5) * 310;
+    pushEvent(item.who, item.mine, offset, { type: 'Chat', text: item.text });
+
+    if (idx === 2) {
+      offset += 45;
+      pushEvent(PEER_DMITRY, false, offset, {
+        type: 'FileShared',
+        root_hash: brandHash,
+        name: 'Brand_Guidelines_2026.zip',
+        size: Math.round(340 * MiB),
+        file_count: 1,
+      });
+    } else if (idx === 23) {
+      offset += 90;
+      pushEvent(PEER_ELENA, false, offset, { type: 'Leave' });
+    } else if (idx === 25) {
+      offset += 60;
+      pushEvent(me, true, offset, {
+        type: 'FileShared',
+        root_hash: lutsHash,
+        name: 'Studio_LUTs_Pack',
+        size: Math.round(48 * MiB),
+        file_count: 14,
+      });
+    } else if (idx === 32) {
+      offset += 35;
+      pushEvent(PEER_MARINA, false, offset, {
+        type: 'FileShared',
+        root_hash: editV4Hash,
+        name: 'Final_Edit_v4_ProRes.mov',
+        size: Math.round(2.4 * GiB),
+        file_count: 1,
+      });
+    }
+  });
+
+  // Shift timestamps so the latest message is ~3 minutes ago
+  const latestWall = events[events.length - 1]?.wall_time ?? nowSec();
+  const shift = nowSec() - 180 - latestWall;
+  for (const ev of events) {
+    ev.wall_time += shift;
+  }
+
+  const brandEv = events.find(
+    (e) => e.body.type === 'FileShared' && e.body.root_hash === brandHash,
+  );
+  const lutsEv = events.find((e) => e.body.type === 'FileShared' && e.body.root_hash === lutsHash);
+  const editV4Ev = events.find(
+    (e) => e.body.type === 'FileShared' && e.body.root_hash === editV4Hash,
+  );
+
+  const files: RoomFileDto[] = [
+    {
+      root_hash: editV4Hash,
+      name: 'Final_Edit_v4_ProRes.mov',
+      size: Math.round(2.4 * GiB),
+      file_count: 1,
+      author: PEER_MARINA.endpoint_id,
+      author_nickname: PEER_MARINA.nickname,
+      wall_time: editV4Ev?.wall_time ?? nowSec() - 1200,
+      mine: false,
+      download_id: null,
+    },
+    {
+      root_hash: lutsHash,
+      name: 'Studio_LUTs_Pack',
+      size: Math.round(48 * MiB),
+      file_count: 14,
+      author: me.endpoint_id,
+      author_nickname: me.nickname,
+      wall_time: lutsEv?.wall_time ?? nowSec() - 3600,
+      mine: true,
+      download_id: null,
+    },
+    {
+      root_hash: brandHash,
+      name: 'Brand_Guidelines_2026.zip',
+      size: Math.round(340 * MiB),
+      file_count: 1,
+      author: PEER_DMITRY.endpoint_id,
+      author_nickname: PEER_DMITRY.nickname,
+      wall_time: brandEv?.wall_time ?? nowSec() - 7200,
+      mine: false,
+      download_id: 'dl-design-kit',
+    },
+  ];
+
+  return {
+    id: roomId,
+    id_text: 'qbl-7k4m2p-9x3v8n-2q5w1r-6y0t4b',
+    name: 'Монтаж и исходники',
+    member_limit: 20,
+    unread_count: 2,
+    online: [me, PEER_MARINA, PEER_DMITRY],
+    events,
+    files,
+    nextLamport: seq + 1,
+  };
+}
+
+function buildGameNightRoom(): MockRoomRecord {
+  const roomId = 'room-game-night';
+  const now = nowSec();
+  const me: OnlinePeerDto = {
+    endpoint_id: mockIdentity.endpoint_id,
+    nickname: mockIdentity.nickname,
+  };
+  const modpackHash = 'b3-modpack-season5';
+
+  const events: RoomEventDto[] = [
+    {
+      id: makeEventId(roomId, 1),
+      room: roomId,
+      author: PEER_IGOR.endpoint_id,
+      author_nickname: PEER_IGOR.nickname,
+      lamport: 1,
+      wall_time: now - 18_000,
+      mine: false,
+      body: { type: 'Meta', name: 'Пятничные катки', member_limit: 10 },
+    },
+    {
+      id: makeEventId(roomId, 2),
+      room: roomId,
+      author: PEER_IGOR.endpoint_id,
+      author_nickname: PEER_IGOR.nickname,
+      lamport: 2,
+      wall_time: now - 17_900,
+      mine: false,
+      body: { type: 'Join', nickname: PEER_IGOR.nickname },
+    },
+    {
+      id: makeEventId(roomId, 3),
+      room: roomId,
+      author: me.endpoint_id,
+      author_nickname: me.nickname,
+      lamport: 3,
+      wall_time: now - 14_400,
+      mine: true,
+      body: { type: 'Join', nickname: me.nickname },
+    },
+    {
+      id: makeEventId(roomId, 4),
+      room: roomId,
+      author: PEER_IGOR.endpoint_id,
+      author_nickname: PEER_IGOR.nickname,
+      lamport: 4,
+      wall_time: now - 9_200,
+      mine: false,
+      body: { type: 'Chat', text: 'Собрал обновлённый модпак на пятницу, без лишнего мусора.' },
+    },
+    {
+      id: makeEventId(roomId, 5),
+      room: roomId,
+      author: PEER_IGOR.endpoint_id,
+      author_nickname: PEER_IGOR.nickname,
+      lamport: 5,
+      wall_time: now - 9_150,
+      mine: false,
+      body: {
+        type: 'FileShared',
+        root_hash: modpackHash,
+        name: 'Modpack_Season5.zip',
+        size: Math.round(612 * MiB),
+        file_count: 1,
+      },
+    },
+    {
+      id: makeEventId(roomId, 6),
+      room: roomId,
+      author: me.endpoint_id,
+      author_nickname: me.nickname,
+      lamport: 6,
+      wall_time: now - 5_400,
+      mine: true,
+      body: { type: 'Chat', text: 'Отлично, вечером скачаю и проверим сервер в 20:00.' },
+    },
+  ];
+
+  const files: RoomFileDto[] = [
+    {
+      root_hash: modpackHash,
+      name: 'Modpack_Season5.zip',
+      size: Math.round(612 * MiB),
+      file_count: 1,
+      author: PEER_IGOR.endpoint_id,
+      author_nickname: PEER_IGOR.nickname,
+      wall_time: now - 9_150,
+      mine: false,
+      download_id: null,
+    },
+  ];
+
+  return {
+    id: roomId,
+    id_text: 'qbl-3c8f1h-5j7m9p-2r4t6v-8w0y2z',
+    name: 'Пятничные катки',
+    member_limit: 10,
+    unread_count: 0,
+    online: [me, PEER_IGOR],
+    events,
+    files,
+    nextLamport: 7,
+  };
+}
+
+const mockRooms = new Map<string, MockRoomRecord>();
+{
+  const studio = buildStudioRoom();
+  const game = buildGameNightRoom();
+  mockRooms.set(studio.id, studio);
+  mockRooms.set(game.id, game);
+}
+
+function toRoomDto(r: MockRoomRecord): RoomDto {
+  return {
+    id: r.id,
+    id_text: r.id_text,
+    name: r.name,
+    member_limit: r.member_limit,
+    unread_count: r.unread_count,
+    online_count: r.online.length,
+  };
+}
+
+function generateMockRoomIdText(): string {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+  const chunk = () =>
+    Array.from({ length: 6 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join('');
+  return `qbl-${chunk()}-${chunk()}-${chunk()}-${chunk()}`;
+}
+
+function normalizeRoomIdText(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, '');
+}
 
 function emit<T>(eventName: string, payload: T): void {
   const set = listeners.get(eventName);
@@ -781,10 +1144,333 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     }
 
     case 'room_list':
-      return [] as RoomDto[] as T;
+      return Array.from(mockRooms.values()).map(toRoomDto) as T;
 
-    case 'room_messages':
-      return [] as RoomEventDto[] as T;
+    case 'room_create': {
+      const name = String(args.name ?? '').trim();
+      if (name.length < 1 || name.length > 64) {
+        throw makeError('Internal', 'Room name must be 1–64 characters');
+      }
+      const rawLimit = args.memberLimit ?? args.member_limit;
+      const memberLimit =
+        typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? Math.round(rawLimit) : 20;
+      if (memberLimit < 2 || memberLimit > 50) {
+        throw makeError('Internal', 'Member limit must be between 2 and 50');
+      }
+
+      const id = `room-mock-${++idSeq}`;
+      const idText = generateMockRoomIdText();
+      const now = nowSec();
+      const me: OnlinePeerDto = {
+        endpoint_id: mockIdentity.endpoint_id,
+        nickname: mockIdentity.nickname,
+      };
+      const metaEv: RoomEventDto = {
+        id: makeEventId(id, 1),
+        room: id,
+        author: me.endpoint_id,
+        author_nickname: me.nickname,
+        lamport: 1,
+        wall_time: now,
+        mine: true,
+        body: { type: 'Meta', name, member_limit: memberLimit },
+      };
+      const joinEv: RoomEventDto = {
+        id: makeEventId(id, 2),
+        room: id,
+        author: me.endpoint_id,
+        author_nickname: me.nickname,
+        lamport: 2,
+        wall_time: now,
+        mine: true,
+        body: { type: 'Join', nickname: me.nickname },
+      };
+      const record: MockRoomRecord = {
+        id,
+        id_text: idText,
+        name,
+        member_limit: memberLimit,
+        unread_count: 0,
+        online: [me],
+        events: [metaEv, joinEv],
+        files: [],
+        nextLamport: 3,
+      };
+      mockRooms.set(id, record);
+      return toRoomDto(record) as T;
+    }
+
+    case 'room_join': {
+      const rawIdText = String(args.idText ?? args.id_text ?? '');
+      const normalized = normalizeRoomIdText(rawIdText);
+      if (!normalized) {
+        throw makeError('RoomNotFound', 'Room ID is empty');
+      }
+      if (normalized === 'qbl-full') {
+        throw makeError('RoomFull', 'Room has reached its member limit');
+      }
+
+      const compactInput = normalized.replace(/-/g, '');
+      for (const room of mockRooms.values()) {
+        const compactRoom = normalizeRoomIdText(room.id_text).replace(/-/g, '');
+        if (compactRoom === compactInput) {
+          return toRoomDto(room) as T;
+        }
+      }
+
+      if (normalized === 'qbl-demo' || compactInput === 'qbldemo01room02abcdef') {
+        const id = `room-joined-${++idSeq}`;
+        const now = nowSec();
+        const me: OnlinePeerDto = {
+          endpoint_id: mockIdentity.endpoint_id,
+          nickname: mockIdentity.nickname,
+        };
+        const record: MockRoomRecord = {
+          id,
+          id_text: normalized.startsWith('qbl-') ? normalized : 'qbl-demo01-room02-abcdef',
+          name: 'Демо-комната друзей',
+          member_limit: 20,
+          unread_count: 0,
+          online: [me, PEER_ELENA],
+          events: [
+            {
+              id: makeEventId(id, 1),
+              room: id,
+              author: PEER_ELENA.endpoint_id,
+              author_nickname: PEER_ELENA.nickname,
+              lamport: 1,
+              wall_time: now - 600,
+              mine: false,
+              body: { type: 'Meta', name: 'Демо-комната друзей', member_limit: 20 },
+            },
+            {
+              id: makeEventId(id, 2),
+              room: id,
+              author: PEER_ELENA.endpoint_id,
+              author_nickname: PEER_ELENA.nickname,
+              lamport: 2,
+              wall_time: now - 300,
+              mine: false,
+              body: { type: 'Chat', text: 'Добро пожаловать! Закидывайте файлы прямо сюда.' },
+            },
+            {
+              id: makeEventId(id, 3),
+              room: id,
+              author: me.endpoint_id,
+              author_nickname: me.nickname,
+              lamport: 3,
+              wall_time: now,
+              mine: true,
+              body: { type: 'Join', nickname: me.nickname },
+            },
+          ],
+          files: [],
+          nextLamport: 4,
+        };
+        mockRooms.set(id, record);
+        return toRoomDto(record) as T;
+      }
+
+      throw makeError('RoomNotFound', 'Room not found or no members online');
+    }
+
+    case 'room_leave': {
+      const id = String(args.id ?? '');
+      if (!mockRooms.has(id)) {
+        throw makeError('RoomNotFound', 'Room not found');
+      }
+      mockRooms.delete(id);
+      return undefined as T;
+    }
+
+    case 'room_messages': {
+      const id = String(args.id ?? '');
+      const room = mockRooms.get(id);
+      if (!room) {
+        throw makeError('RoomNotFound', 'Room not found');
+      }
+      const limit = Math.max(1, Math.min(200, Number(args.limit ?? 30)));
+      const before = typeof args.before === 'string' && args.before ? args.before : undefined;
+
+      let endIdx = room.events.length;
+      if (before) {
+        const foundIdx = room.events.findIndex((e) => e.id === before);
+        endIdx = foundIdx === -1 ? 0 : foundIdx;
+      }
+      const startIdx = Math.max(0, endIdx - limit);
+      return room.events.slice(startIdx, endIdx).map((e) => ({ ...e })) as T;
+    }
+
+    case 'room_send': {
+      const id = String(args.id ?? '');
+      const room = mockRooms.get(id);
+      if (!room) {
+        throw makeError('RoomNotFound', 'Room not found');
+      }
+      const text = String(args.text ?? '');
+      if (text.trim().length === 0 || text.length > 4000) {
+        throw makeError('Internal', 'Message text must be 1–4000 characters');
+      }
+      const seq = room.nextLamport++;
+      const ev: RoomEventDto = {
+        id: makeEventId(id, seq),
+        room: id,
+        author: mockIdentity.endpoint_id,
+        author_nickname: mockIdentity.nickname,
+        lamport: seq,
+        wall_time: nowSec(),
+        mine: true,
+        body: { type: 'Chat', text },
+      };
+      room.events.push(ev);
+      emit<RoomEventDto>('room://event', { ...ev });
+      return { ...ev } as T;
+    }
+
+    case 'room_share_file': {
+      const id = String(args.id ?? '');
+      const room = mockRooms.get(id);
+      if (!room) {
+        throw makeError('RoomNotFound', 'Room not found');
+      }
+      const path = String(args.path ?? '');
+      if (!path) {
+        throw makeError('Io', 'No file or folder path selected');
+      }
+      const name = basename(path);
+      const isFolder = !name.includes('.');
+      const size = isFolder ? Math.round(185 * MiB) : Math.round(64 * MiB);
+      const fileCount = isFolder ? 9 : 1;
+      const rootHash = `b3-room-${++idSeq}-${Date.now().toString(36)}`;
+      const seq = room.nextLamport++;
+      const wallTime = nowSec();
+      const ev: RoomEventDto = {
+        id: makeEventId(id, seq),
+        room: id,
+        author: mockIdentity.endpoint_id,
+        author_nickname: mockIdentity.nickname,
+        lamport: seq,
+        wall_time: wallTime,
+        mine: true,
+        body: {
+          type: 'FileShared',
+          root_hash: rootHash,
+          name,
+          size,
+          file_count: fileCount,
+        },
+      };
+      room.events.push(ev);
+      room.files.unshift({
+        root_hash: rootHash,
+        name,
+        size,
+        file_count: fileCount,
+        author: mockIdentity.endpoint_id,
+        author_nickname: mockIdentity.nickname,
+        wall_time: wallTime,
+        mine: true,
+        download_id: null,
+      });
+      emit<RoomEventDto>('room://event', { ...ev });
+      return { ...ev } as T;
+    }
+
+    case 'room_download_file': {
+      const id = String(args.id ?? '');
+      const room = mockRooms.get(id);
+      if (!room) {
+        throw makeError('RoomNotFound', 'Room not found');
+      }
+      const rootHash = String(args.rootHash ?? args.root_hash ?? '');
+      const file = room.files.find((f) => f.root_hash === rootHash);
+      if (!file) {
+        throw makeError('NotFound', 'File not found in room');
+      }
+      if (file.download_id) {
+        const existing = downloads.get(file.download_id);
+        if (existing) {
+          return toDownloadDto(existing) as T;
+        }
+      }
+      const dlId = `dl-room-${++idSeq}`;
+      const record: MockDownloadRecord = {
+        id: dlId,
+        name: file.name,
+        totalBytes: Math.max(file.size, 1024),
+        downloadedBytes: 0,
+        targetDir: String(args.targetDir ?? args.target_dir ?? mockSettings.download_dir),
+        state: 'Connecting',
+        connType: 'Direct',
+        createdAt: nowMs(),
+        downRate: 0,
+        upRate: 0,
+        peers: 1,
+      };
+      downloads.set(dlId, record);
+      file.download_id = dlId;
+      return toDownloadDto(record) as T;
+    }
+
+    case 'room_remove_file': {
+      const id = String(args.id ?? '');
+      const room = mockRooms.get(id);
+      if (!room) {
+        throw makeError('RoomNotFound', 'Room not found');
+      }
+      const rootHash = String(args.rootHash ?? args.root_hash ?? '');
+      const idx = room.files.findIndex((f) => f.root_hash === rootHash);
+      if (idx === -1) {
+        throw makeError('NotFound', 'File not found in room');
+      }
+      if (!room.files[idx].mine) {
+        throw makeError('Internal', 'Only the author can remove a shared file');
+      }
+      room.files.splice(idx, 1);
+      const seq = room.nextLamport++;
+      const ev: RoomEventDto = {
+        id: makeEventId(id, seq),
+        room: id,
+        author: mockIdentity.endpoint_id,
+        author_nickname: mockIdentity.nickname,
+        lamport: seq,
+        wall_time: nowSec(),
+        mine: true,
+        body: { type: 'FileRemoved', root_hash: rootHash },
+      };
+      room.events.push(ev);
+      emit<RoomEventDto>('room://event', { ...ev });
+      return { ...ev } as T;
+    }
+
+    case 'room_files': {
+      const id = String(args.id ?? '');
+      const room = mockRooms.get(id);
+      if (!room) {
+        throw makeError('RoomNotFound', 'Room not found');
+      }
+      return [...room.files]
+        .sort((a, b) => b.wall_time - a.wall_time)
+        .map((f) => ({ ...f })) as T;
+    }
+
+    case 'room_presence': {
+      const id = String(args.id ?? '');
+      const room = mockRooms.get(id);
+      if (!room) {
+        throw makeError('RoomNotFound', 'Room not found');
+      }
+      return room.online.map((p) => ({ ...p })) as T;
+    }
+
+    case 'room_mark_read': {
+      const id = String(args.id ?? '');
+      const room = mockRooms.get(id);
+      if (room) {
+        room.unread_count = 0;
+      }
+      return undefined as T;
+    }
 
     case 'settings_get':
       return { ...mockSettings } as T;

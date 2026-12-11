@@ -186,6 +186,51 @@ fn content_request(root: Hash, selected: Option<&[u32]>) -> GetRequest {
     }
 }
 
+/// Bytes a partial copy must be ahead of us before its prefix is fetched from it.
+const MIN_PREFIX: u64 = 4 * 1024 * 1024;
+/// Chunk group of the iroh-blobs outboard (16 KiB = 16 chunks of 1 KiB).
+const GROUP_CHUNKS: u64 = 16;
+
+/// Request for what a partial copy that announced `peer_have` bytes holds (SC-005): it
+/// downloads the files in order, so it has the first files complete and a prefix of the
+/// next one. The prefix is cut to whole chunk groups minus one, and never includes the
+/// tail of a file (its size proof comes from a complete source). `None` = nothing to ask.
+fn prefix_request(
+    root: Hash,
+    sizes: &[u64],
+    selected: Option<&[u32]>,
+    peer_have: u64,
+) -> Option<GetRequest> {
+    let mut b = GetRequest::builder()
+        .root(ChunkRanges::all())
+        .offset(1, ChunkRanges::all());
+    let mut left = peer_have;
+    let mut any = false;
+    for (i, size) in sizes.iter().enumerate() {
+        if left == 0 {
+            break;
+        }
+        let wanted = selected.is_none_or(|s| s.contains(&(i as u32)));
+        let take = left.min(*size);
+        // The peer's own selection is unknown: count only the files we want too.
+        if !wanted {
+            continue;
+        }
+        left -= take;
+        if take == *size {
+            b = b.offset(2 + i as u64, ChunkRanges::all());
+            any = true;
+        } else {
+            let groups = (take / 1024 / GROUP_CHUNKS).saturating_sub(1);
+            if groups > 0 {
+                b = b.offset(2 + i as u64, ChunkRanges::chunks(0..groups * GROUP_CHUNKS));
+                any = true;
+            }
+        }
+    }
+    any.then(|| b.build(root))
+}
+
 /// Network part: collection and sizes into `store`. The error text is for the UI.
 async fn pull_meta(
     store: &BlobStore,
@@ -480,8 +525,11 @@ impl Ctx {
         let mut ready = Vec::new();
         let mut best_pos: Option<u32> = None;
         for (_, peer, reply) in replies {
-            let Some(reply) = reply else { continue };
+            let Some((reply, rtt)) = reply else { continue };
             inner.provider.remember_nickname(peer, reply.nickname());
+            if let Some(ms) = rtt {
+                inner.provider.set_rtt(peer, ms);
+            }
             match reply {
                 crate::hello::Reply::Welcome { .. } => ready.push(peer),
                 crate::hello::Reply::Busy { queue_pos, .. } => {
@@ -697,6 +745,29 @@ impl Ctx {
                 }
                 continue;
             };
+            // A partial copy well ahead of us: take its prefix from it first (SC-005).
+            let sizes: Vec<u64> = files.iter().map(|f| f.size).collect();
+            let prefix = ready
+                .iter()
+                .filter(|p| !providers.contains(p))
+                .filter_map(|p| self.inner.swarm.have_of(&self.id, p).map(|h| (*p, h)))
+                .filter(|(_, h)| *h < total && *h >= have + MIN_PREFIX)
+                .max_by_key(|(_, h)| *h)
+                .and_then(|(p, h)| {
+                    prefix_request(root, &sizes, rec.selected.as_deref(), h).map(|r| (p, r))
+                });
+            let (attempt_req, ready) = match prefix {
+                Some((p, r)) => (r, vec![p]),
+                None => (request.clone(), ready),
+            };
+            let from_prefix = attempt_req != request;
+            // Progress items count the local part of the attempt's own request.
+            let attempt_local = store
+                .remote()
+                .local_for_request(attempt_req.clone())
+                .await
+                .map_err(ierr)?
+                .local_bytes();
             let peers = ready.len() as u32;
             let tried = ready.clone();
             let mut failed = false;
@@ -705,7 +776,7 @@ impl Ctx {
             let mut disk_full: Option<(u64, u64)> = None;
             match store
                 .downloader(endpoint)
-                .download(request.clone(), ready)
+                .download(attempt_req, ready)
                 .stream()
                 .await
             {
@@ -729,7 +800,7 @@ impl Ctx {
                                 downloading = true;
                                 self.set_state(DownloadState::Downloading).await?;
                             }
-                            let done = n.min(total);
+                            let done = (have + n.saturating_sub(attempt_local)).min(total);
                             // Download limit: not reading the progress stream holds the
                             // downloader back (bounded channel → QUIC flow control).
                             let prev = self.live.load(Ordering::Relaxed);
@@ -796,6 +867,10 @@ impl Ctx {
             }
             if progressed {
                 backoff = Duration::from_secs(1);
+                if from_prefix && !failed {
+                    // The prefix is here: go on with the rest at once.
+                    continue;
+                }
             } else {
                 // Partial copies that welcomed us but gave nothing (they lack the ranges we
                 // need) are skipped for a while; complete seeds and the invite providers
@@ -1313,7 +1388,7 @@ impl Node {
             }
             let reply =
                 crate::hello::ask(&inner.endpoint, origin, &nickname, Some(rec.id), rec.total_bytes, true).await;
-            if let Some(crate::hello::Reply::Stopped { signature, .. }) = reply {
+            if let Some((crate::hello::Reply::Stopped { signature, .. }, _)) = reply {
                 let msg = crate::swarm::Msg::Stopped {
                     root_hash: rec.id,
                     signature,
@@ -1353,7 +1428,7 @@ impl Node {
                 endpoint_id: p.to_string(),
                 nickname: self.inner.provider.nickname_of(&p),
                 conn_type: crate::conn_type(&self.inner, p).await,
-                rtt_ms: None,
+                rtt_ms: self.inner.provider.rtt_of(&p),
                 down_rate: 0,
                 up_rate: 0,
                 progress: (live.total_bytes > 0)

@@ -75,6 +75,7 @@ impl ProtocolHandler for HelloHandler {
             let bytes = recv.read_to_end(MAX_MSG).await.map_err(AcceptError::from_err)?;
             let hello: Hello = postcard::from_bytes(&bytes).map_err(AcceptError::from_err)?;
             let mut reply = self.provider.on_hello(peer, &hello);
+            self.provider.record_rtt(peer, &conn);
             if let (Reply::NotServed { nickname }, Some(root)) = (&reply, hello.root)
                 && self.provider.is_stopped(&root)
             {
@@ -99,8 +100,8 @@ impl ProtocolHandler for HelloHandler {
     }
 }
 
-/// Client side: asks `peer` about `root`. `None` when the peer is unreachable or speaks
-/// something else.
+/// Client side: asks `peer` about `root`; also the round-trip time of the connection.
+/// `None` when the peer is unreachable or speaks something else.
 pub(crate) async fn ask(
     endpoint: &Endpoint,
     peer: EndpointId,
@@ -108,7 +109,7 @@ pub(crate) async fn ask(
     root: Option<[u8; 32]>,
     have: u64,
     probe: bool,
-) -> Option<Reply> {
+) -> Option<(Reply, Option<u32>)> {
     let exchange = async {
         let conn = endpoint.connect(peer, ALPN).await.ok()?;
         let (mut send, mut recv) = conn.open_bi().await.ok()?;
@@ -122,8 +123,9 @@ pub(crate) async fn ask(
         send.write_all(&postcard::to_stdvec(&hello).ok()?).await.ok()?;
         send.finish().ok()?;
         let bytes = recv.read_to_end(MAX_MSG).await.ok()?;
+        let rtt = crate::share::conn_rtt(&conn);
         conn.close(0u32.into(), b"bye");
-        postcard::from_bytes::<Reply>(&bytes).ok()
+        postcard::from_bytes::<Reply>(&bytes).ok().map(|r| (r, rtt))
     };
     tokio::time::timeout(TIMEOUT, exchange).await.ok().flatten()
 }

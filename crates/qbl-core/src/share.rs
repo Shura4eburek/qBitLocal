@@ -264,6 +264,17 @@ struct Live {
 }
 
 /// A blob connection of a receiver.
+/// How long a measured round-trip time is shown without a fresh measurement.
+const RTT_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Round-trip time of the selected path of a connection, in ms.
+pub(crate) fn conn_rtt(conn: &Connection) -> Option<u32> {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map(|p| p.rtt().as_millis().min(u128::from(u32::MAX)) as u32)
+}
+
 struct Conn {
     peer: Option<EndpointId>,
     /// Kept to close the connection when it idles (set by [`BlobsGate`]).
@@ -325,6 +336,8 @@ struct State {
     gate: Gate,
     /// Nicknames learned through `qbl/hello`.
     nicknames: HashMap<EndpointId, String>,
+    /// Last measured round-trip time of peers (ms) and when.
+    rtts: HashMap<EndpointId, (u32, Instant)>,
     limits: ConnLimits,
     nickname: String,
     /// Downloads in progress served to the swarm from their own store.
@@ -494,6 +507,33 @@ impl Provider {
 
     pub(crate) fn nickname_of(&self, peer: &EndpointId) -> Option<String> {
         self.lock().nicknames.get(peer).cloned()
+    }
+
+    /// Remembers the round-trip time of a connection to `peer` (hello exchanges).
+    pub(crate) fn record_rtt(&self, peer: EndpointId, conn: &Connection) {
+        if let Some(ms) = conn_rtt(conn) {
+            self.lock().rtts.insert(peer, (ms, Instant::now()));
+        }
+    }
+
+    pub(crate) fn set_rtt(&self, peer: EndpointId, ms: u32) {
+        self.lock().rtts.insert(peer, (ms, Instant::now()));
+    }
+
+    /// Round-trip time to `peer`: from a live blob connection, else the last measured one
+    /// (forgotten after [`RTT_TTL`]).
+    pub(crate) fn rtt_of(&self, peer: &EndpointId) -> Option<u32> {
+        let st = self.lock();
+        st.conns
+            .values()
+            .filter(|c| c.peer.as_ref() == Some(peer))
+            .find_map(|c| c.handle.as_ref().and_then(conn_rtt))
+            .or_else(|| {
+                st.rtts
+                    .get(peer)
+                    .filter(|(_, at)| at.elapsed() < RTT_TTL)
+                    .map(|(ms, _)| *ms)
+            })
     }
 
     pub(crate) fn remember_nickname(&self, peer: EndpointId, nickname: &str) {
@@ -1176,7 +1216,7 @@ impl Node {
                 endpoint_id: peer.id.to_string(),
                 nickname: provider.nickname_of(&peer.id),
                 conn_type: crate::conn_type(&self.inner, peer.id).await,
-                rtt_ms: None,
+                rtt_ms: provider.rtt_of(&peer.id),
                 down_rate: 0,
                 up_rate: peer.up_rate,
                 progress: peer.progress,

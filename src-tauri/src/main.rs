@@ -59,6 +59,38 @@ where
     })
 }
 
+/// Asks WebView2 to trim its memory while the window is not in use (SC-006): it drops
+/// caches when unfocused and grows back when focused again.
+#[cfg(windows)]
+fn webview_memory_low(app: &AppHandle, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.with_webview(move |wv| {
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        // SAFETY: COM calls on the controller of a live webview, on its own thread.
+        unsafe {
+            if let Ok(core) = wv.controller().CoreWebView2()
+                && let Ok(core19) = core.cast::<ICoreWebView2_19>()
+            {
+                let _ = core19.SetMemoryUsageTargetLevel(level);
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn webview_memory_low(_app: &AppHandle, _low: bool) {}
+
 /// Started in the tray by autostart and the window was not opened yet: no window is
 /// not a reason to exit even when "close to tray" is off.
 static STARTED_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -315,6 +347,13 @@ fn main() {
         })
         // Closing the window to the tray really closes it (the WebView is freed); the app
         // keeps running because the exit is prevented below.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(focused) = event
+                && window.label() == "main"
+            {
+                webview_memory_low(window.app_handle(), !focused);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::identity_get,
             commands::identity_set_nickname,

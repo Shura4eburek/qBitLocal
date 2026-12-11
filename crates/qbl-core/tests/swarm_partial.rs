@@ -59,6 +59,13 @@ async fn partial_receiver_serves_others() {
         .unwrap_or_else(|| panic!("A should list B: {peers:?}"));
     let progress = pb.progress.expect("progress of B");
     assert!(progress > 0.2 && progress < 1.0, "{progress}");
+    // FR-005 / ipc.md: round-trip time is measured on both sides.
+    assert!(pb.rtt_ms.is_some(), "A should know the RTT to B: {pb:?}");
+    let pa = b.peers_of(&sid).await.unwrap();
+    assert!(
+        pa.iter().any(|p| p.endpoint_id == a.endpoint_id().to_string() && p.rtt_ms.is_some()),
+        "B should know the RTT to A: {pa:?}"
+    );
 
     // A pauses: from now on only B (partial) can serve C.
     a.pause_share(&sid).await.unwrap();
@@ -173,6 +180,59 @@ async fn download_pauses_when_disk_fills_during_transfer() {
     assert!(same_content(&src, &target.join("disk.bin")));
 
     for n in [c, a] {
+        n.shutdown().await;
+    }
+}
+
+/// SC-005: both receivers download at the same time, the first one started earlier:
+/// the second takes at least 30% from the first (so the sender uploads less than
+/// two copies minus 30%).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_receiver_takes_from_first_while_both_download() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lookup = MemoryLookup::new();
+    let a = start(&dirs(tmp.path(), "a"), &lookup, None).await;
+    let b = start(&dirs(tmp.path(), "b"), &lookup, None).await;
+    let c = start(&dirs(tmp.path(), "c"), &lookup, None).await;
+
+    let size = 24 * MIB;
+    let src = tmp.path().join("src").join("both.bin");
+    write_pseudo_random(&src, size, 81);
+    let share = a.create_share(&src).await.unwrap();
+    let sid = id_to_hex(&share.id);
+    let invite = a.share_invite_text(&sid).await.unwrap();
+    set_upload_limit(&a, 3072).await;
+
+    let rec_b = b
+        .start_download(&invite, Some(tmp.path().join("dl_b")), None)
+        .await
+        .unwrap();
+    wait_until(TIMEOUT, || async { record(&b, &rec_b.id).await.downloaded_bytes >= 12 * MIB }).await;
+    let target_c = tmp.path().join("dl_c");
+    let rec_c = c.start_download(&invite, Some(target_c.clone()), None).await.unwrap();
+    wait_completed(&b, &rec_b.id, TIMEOUT).await;
+    wait_completed(&c, &rec_c.id, TIMEOUT).await;
+    assert!(same_content(&src, &target_c.join("both.bin")));
+
+    let sent_by_a = a
+        .list_shares()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == share.id)
+        .unwrap()
+        .uploaded_bytes;
+    let from_b = (2 * size).saturating_sub(sent_by_a);
+    eprintln!("SC-005: A sent {} KiB, C took {} KiB of {} from B", sent_by_a / 1024, from_b / 1024, size / 1024);
+    assert!(
+        from_b * 10 >= size * 3,
+        "C got only {} MiB of {} from B (A sent {} MiB)",
+        from_b / MIB,
+        size / MIB,
+        sent_by_a / MIB
+    );
+
+    for n in [c, b, a] {
         n.shutdown().await;
     }
 }

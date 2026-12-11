@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use iroh::{Endpoint, EndpointId};
@@ -41,6 +41,8 @@ use crate::{
 const META_TIMEOUT: Duration = Duration::from_secs(20);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How often a queued receiver asks the providers again.
+const QUEUE_POLL: Duration = Duration::from_secs(2);
 const PERSIST_EVERY: Duration = Duration::from_secs(2);
 const STORE_DIR: &str = ".qbl-store";
 const EXPORTED_MARKER: &str = "exported.txt";
@@ -306,14 +308,31 @@ struct Ctx {
     id: [u8; 32],
     cancel: CancellationToken,
     live: Arc<AtomicU64>,
+    /// Position in a provider queue while `Queued`, 0 otherwise.
+    queue_pos: Arc<AtomicU32>,
 }
 
-async fn run(inner: Arc<Inner>, id: [u8; 32], cancel: CancellationToken, live: Arc<AtomicU64>) {
+/// Which providers can serve us right now (asked through `qbl/hello`).
+enum Pick {
+    Ready(Vec<EndpointId>),
+    /// Every reachable provider is busy (best position is in `queue_pos`).
+    Queued,
+    Nobody,
+}
+
+async fn run(
+    inner: Arc<Inner>,
+    id: [u8; 32],
+    cancel: CancellationToken,
+    live: Arc<AtomicU64>,
+    queue_pos: Arc<AtomicU32>,
+) {
     let cx = Ctx {
         inner: inner.clone(),
         id,
         cancel,
         live,
+        queue_pos,
     };
     if let Err(e) = cx.drive().await {
         if !cx.cancel.is_cancelled() {
@@ -378,11 +397,83 @@ impl Ctx {
         });
     }
 
-    /// Sleeps `delay` unless cancelled; `false` = cancelled.
+    /// Sleeps `delay` unless cancelled or a new seed shows up; `false` = cancelled.
     async fn wait(&self, delay: Duration) -> bool {
+        let changed = self.inner.swarm.changed(&self.id);
+        let seed = async {
+            match changed {
+                Some(n) => n.notified().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = self.cancel.cancelled() => false,
             _ = tokio::time::sleep(delay) => true,
+            _ = seed => true,
+        }
+    }
+
+    /// Asks the invite providers and the seeds of the swarm whether they serve us now.
+    async fn pick(&self, invite_providers: &[EndpointId]) -> Pick {
+        let inner = &self.inner;
+        let me = inner.endpoint.id();
+        let mut candidates: Vec<EndpointId> = Vec::new();
+        for p in invite_providers
+            .iter()
+            .copied()
+            .chain(inner.swarm.providers(&self.id))
+        {
+            if p != me && !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        }
+        let nickname = inner.nickname();
+        let mut asks = tokio::task::JoinSet::new();
+        for p in candidates {
+            let (endpoint, nickname, root) = (inner.endpoint.clone(), nickname.clone(), self.id);
+            asks.spawn(async move { (p, crate::hello::ask(&endpoint, p, &nickname, Some(root)).await) });
+        }
+        let replies: Vec<_> = asks.join_all().await;
+        let mut ready = Vec::new();
+        let mut best_pos: Option<u32> = None;
+        for (peer, reply) in replies {
+            let Some(reply) = reply else { continue };
+            inner.provider.remember_nickname(peer, reply.nickname());
+            match reply {
+                crate::hello::Reply::Welcome { .. } => ready.push(peer),
+                crate::hello::Reply::Busy { queue_pos, .. } => {
+                    best_pos = Some(best_pos.map_or(queue_pos, |b| b.min(queue_pos)));
+                }
+                crate::hello::Reply::NotServed { .. } => {}
+            }
+        }
+        if !ready.is_empty() {
+            self.queue_pos.store(0, Ordering::Relaxed);
+            Pick::Ready(ready)
+        } else if let Some(pos) = best_pos {
+            self.queue_pos.store(pos, Ordering::Relaxed);
+            Pick::Queued
+        } else {
+            self.queue_pos.store(0, Ordering::Relaxed);
+            Pick::Nobody
+        }
+    }
+
+    /// Waits after a failed `pick`; `false` = cancelled.
+    async fn wait_for_slot(&self, pick: &Pick, backoff: &mut Duration, done: u64, total: u64) -> Result<bool> {
+        match pick {
+            Pick::Queued => {
+                self.set_state(DownloadState::Queued).await?;
+                self.progress("Queued", done, total, 0, 0);
+                Ok(self.wait(QUEUE_POLL).await)
+            }
+            _ => {
+                self.set_state(DownloadState::WaitingForPeers).await?;
+                self.progress("WaitingForPeers", done, total, 0, 0);
+                let delay = *backoff;
+                *backoff = (*backoff * 2).min(MAX_BACKOFF);
+                Ok(self.wait(delay).await)
+            }
         }
     }
 
@@ -394,6 +485,12 @@ impl Ctx {
         }
         let providers: Vec<EndpointId> = invite.providers.iter().map(|p| p.id).collect();
         let root = Hash::from_bytes(self.id);
+        if let Some(origin) = providers.first() {
+            self.inner
+                .swarm
+                .join(self.id, *origin, providers.clone())
+                .await;
+        }
         let dir = store_dir(&rec.target_dir, &self.id);
         let store = FsStore::load(&dir)
             .await
@@ -401,6 +498,10 @@ impl Ctx {
         let res = self.transfer(&rec, root, &providers, &store, &dir).await;
         // Always close the store: it flushes the partial data that makes resume possible.
         let _ = store.shutdown().await;
+        self.queue_pos.store(0, Ordering::Relaxed);
+        if !matches!(res, Ok(Outcome::Exported(_))) {
+            self.inner.swarm.leave(&self.id).await;
+        }
         match res? {
             Outcome::Stopped => Ok(()),
             Outcome::Exported(files) => self.finish(&rec, &invite, root, files, &dir).await,
@@ -422,20 +523,34 @@ impl Ctx {
         // 1. Collection and sizes.
         self.set_state(DownloadState::Connecting).await?;
         let files = loop {
-            let pulled = tokio::select! {
-                _ = self.cancel.cancelled() => return Ok(Outcome::Stopped),
-                r = tokio::time::timeout(META_TIMEOUT, pull_meta(store, endpoint, root, providers)) => r,
+            let meta_local = store
+                .remote()
+                .local_for_request(meta_request(root))
+                .await
+                .map_err(ierr)?
+                .is_complete();
+            let pick = if meta_local {
+                Pick::Ready(Vec::new())
+            } else {
+                tokio::select! {
+                    _ = self.cancel.cancelled() => return Ok(Outcome::Stopped),
+                    p = self.pick(providers) => p,
+                }
             };
-            match pulled {
-                Ok(Ok(())) => break load_files(store, root).await?,
-                Ok(Err(e)) => tracing::debug!("metadata: {e}"),
-                Err(_) => tracing::debug!("metadata: timeout"),
+            if let Pick::Ready(ready) = &pick {
+                let pulled = tokio::select! {
+                    _ = self.cancel.cancelled() => return Ok(Outcome::Stopped),
+                    r = tokio::time::timeout(META_TIMEOUT, pull_meta(store, endpoint, root, ready)) => r,
+                };
+                match pulled {
+                    Ok(Ok(())) => break load_files(store, root).await?,
+                    Ok(Err(e)) => tracing::debug!("metadata: {e}"),
+                    Err(_) => tracing::debug!("metadata: timeout"),
+                }
             }
-            self.set_state(DownloadState::WaitingForPeers).await?;
-            if !self.wait(backoff).await {
+            if !self.wait_for_slot(&pick, &mut backoff, 0, 0).await? {
                 return Ok(Outcome::Stopped);
             }
-            backoff = (backoff * 2).min(MAX_BACKOFF);
         };
 
         let selected: Vec<u32> = match &rec.selected {
@@ -490,12 +605,25 @@ impl Ctx {
             }
 
             self.set_state(DownloadState::Connecting).await?;
+            let pick = tokio::select! {
+                _ = self.cancel.cancelled() => return Ok(Outcome::Stopped),
+                p = self.pick(providers) => p,
+            };
+            let Pick::Ready(ready) = pick else {
+                if !self.wait_for_slot(&pick, &mut backoff, have, total).await? {
+                    let done = self.live.load(Ordering::Relaxed);
+                    self.update(move |r| r.downloaded_bytes = done).await?;
+                    return Ok(Outcome::Stopped);
+                }
+                continue;
+            };
+            let peers = ready.len() as u32;
             let mut failed = false;
             let mut progressed = false;
             let mut downloading = false;
             match store
                 .downloader(endpoint)
-                .download(request.clone(), Shuffled::new(providers.to_vec()))
+                .download(request.clone(), Shuffled::new(ready))
                 .stream()
                 .await
             {
@@ -523,7 +651,7 @@ impl Ctx {
                             progressed |= done > have;
                             self.live.store(done, Ordering::Relaxed);
                             let rate = meter.update(done);
-                            self.progress("Downloading", done, total, rate, 1);
+                            self.progress("Downloading", done, total, rate, peers);
                             if last_persist.elapsed() >= PERSIST_EVERY {
                                 last_persist = Instant::now();
                                 self.update(move |r| r.downloaded_bytes = done).await?;
@@ -555,12 +683,9 @@ impl Ctx {
             if progressed {
                 backoff = Duration::from_secs(1);
             }
-            self.set_state(DownloadState::WaitingForPeers).await?;
-            self.progress("WaitingForPeers", done, total, 0, 0);
-            if !self.wait(backoff).await {
+            if !self.wait_for_slot(&Pick::Nobody, &mut backoff, done, total).await? {
                 return Ok(Outcome::Stopped);
             }
-            backoff = (backoff * 2).min(MAX_BACKOFF);
         }
 
         // 3. Every received range is verified while it arrives; here we only make sure that
@@ -644,6 +769,9 @@ impl Ctx {
         self.set_state(DownloadState::Completed).await?;
         self.progress("Completed", total, total, 0, 0);
 
+        if !(rec.seeding && rec.selected.is_none()) {
+            self.inner.swarm.leave(&self.id).await;
+        }
         if rec.seeding && rec.selected.is_none() {
             let stamps: Vec<FileStamp> = manifest
                 .files
@@ -717,8 +845,12 @@ async fn seed(inner: Arc<Inner>, root: Hash, stamps: Vec<FileStamp>, rec: ShareR
         tracing::warn!("cannot tag seed: {e}");
         return;
     }
+    let (id, total) = (rec.id, rec.total_size);
     match load_members(inner.blobs.as_ref(), root).await {
-        Ok(members) => inner.provider.insert(rec, members, Vec::new(), false),
+        Ok(members) => {
+            inner.provider.insert(rec, members, Vec::new(), false);
+            inner.swarm.set_seeding(&id, Some(total)).await;
+        }
         Err(e) => tracing::warn!("cannot index seed: {e}"),
     }
 }
@@ -871,14 +1003,20 @@ impl Node {
         }
         let cancel = inner.cancel.child_token();
         let done = Arc::new(AtomicU64::new(0));
-        let handle = inner
-            .tasks
-            .spawn(run(inner.clone(), id, cancel.clone(), done.clone()));
+        let queue_pos = Arc::new(AtomicU32::new(0));
+        let handle = inner.tasks.spawn(run(
+            inner.clone(),
+            id,
+            cancel.clone(),
+            done.clone(),
+            queue_pos.clone(),
+        ));
         map.insert(
             id,
             DownloadRuntime {
                 cancel,
                 done,
+                queue_pos,
                 handle: Some(handle),
             },
         );
@@ -949,6 +1087,7 @@ impl Node {
         let rec = self.download_record(id).await?;
         self.stop_task(&rec.id).await;
         self.inner.provider.remove(&rec.id);
+        self.inner.swarm.leave(&rec.id).await;
         // The tag may not exist; that is fine.
         let _ = self.inner.blobs.tags().delete(seed_tag(&rec.id)).await;
         let (dir, target, data_dir, id) = (
@@ -984,6 +1123,39 @@ impl Node {
         Ok(())
     }
 
+    /// Position in a provider queue while the download is `Queued`.
+    pub fn download_queue_pos(&self, id: &[u8; 32]) -> Option<u32> {
+        let pos = self
+            .inner
+            .downloads()
+            .get(id)
+            .map(|rt| rt.queue_pos.load(Ordering::Relaxed))?;
+        (pos > 0).then_some(pos)
+    }
+
+    /// The original sender stopped the share: stop serving our completed copy (FR-010).
+    pub(crate) async fn stop_seeding(&self, id: [u8; 32]) {
+        let inner = &self.inner;
+        let own = matches!(inner.db(move |db| db.get_share(&id)).await, Ok(Some(_)));
+        let rec = inner.db(move |db| db.get_download(&id)).await.ok().flatten();
+        if own || rec.is_none() {
+            return;
+        }
+        inner.provider.remove(&id);
+        let _ = inner.blobs.tags().delete(seed_tag(&id)).await;
+        let _ = inner
+            .db(move |db| {
+                if let Some(mut r) = db.get_download(&id)? {
+                    r.seeding = false;
+                    db.put_download(&r)?;
+                }
+                Ok(())
+            })
+            .await;
+        inner.swarm.leave(&id).await;
+        tracing::info!("share {} was stopped by its sender", id_to_hex(&id));
+    }
+
     /// Directory of the files of a download (for "open folder"): the first exported file.
     pub async fn download_location(&self, id: &str) -> Result<PathBuf> {
         let rec = self.download_record(id).await?;
@@ -1000,12 +1172,18 @@ impl Node {
         let invite = InviteV1::decode(&rec.invite)?;
         let live = self.with_live(rec.clone());
         let active = matches!(rec.state, DownloadState::Downloading);
+        let mut sources: Vec<EndpointId> = invite.providers.iter().map(|p| p.id).collect();
+        for p in self.inner.swarm.providers(&id) {
+            if !sources.contains(&p) {
+                sources.push(p);
+            }
+        }
         let mut out = Vec::new();
-        for p in invite.providers {
+        for p in sources {
             out.push(PeerInfo {
-                endpoint_id: p.id.to_string(),
-                nickname: None,
-                conn_type: crate::conn_type(&self.inner, p.id).await,
+                endpoint_id: p.to_string(),
+                nickname: self.inner.provider.nickname_of(&p),
+                conn_type: crate::conn_type(&self.inner, p).await,
                 rtt_ms: None,
                 down_rate: 0,
                 up_rate: 0,
@@ -1044,6 +1222,14 @@ impl Node {
             return;
         };
         let root = Hash::from_bytes(rec.id);
+        let providers: Vec<EndpointId> = invite.providers.iter().map(|p| p.id).collect();
+        if let Some(origin) = providers.first() {
+            for p in &invite.providers {
+                inner.lookup.add_endpoint_info(p.clone());
+            }
+            inner.swarm.join(rec.id, *origin, providers.clone()).await;
+            inner.swarm.set_seeding(&rec.id, Some(rec.total_bytes)).await;
+        }
         match load_members(inner.blobs.as_ref(), root).await {
             Ok(members) => inner.provider.insert(
                 ShareRecord {

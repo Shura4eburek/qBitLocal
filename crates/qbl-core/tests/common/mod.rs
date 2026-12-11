@@ -109,3 +109,31 @@ pub async fn wait_completed(node: &Node, id: &[u8; 32], timeout: Duration) -> Do
     assert_eq!(rec.state, DownloadState::Completed, "{rec:?}");
     rec
 }
+
+/// Polls an async condition until it holds.
+pub async fn wait_until<F, Fut>(timeout: Duration, cond: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let started = Instant::now();
+    while started.elapsed() < timeout {
+        if cond().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("condition not reached in {timeout:?}");
+}
+
+/// Starts a node with an idle-disconnect override.
+pub async fn start_with_idle(d: &Dirs, lookup: &MemoryLookup, idle: Duration) -> Node {
+    let mut cfg = NodeConfig::new(&d.data, &d.config);
+    cfg.relay = Some(RelayChoice::Disabled);
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.memory_lookup = Some(lookup.clone());
+    cfg.idle_disconnect = Some(idle);
+    let node = Node::start(cfg).await.expect("start node");
+    lookup.add_endpoint_info(node.endpoint_addr());
+    node
+}

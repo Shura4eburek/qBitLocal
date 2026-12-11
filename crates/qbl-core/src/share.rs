@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use iroh::EndpointId;
+use iroh::endpoint::Connection;
+use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh_blobs::api::Store as BlobStore;
 use iroh_blobs::api::TempTag;
 use iroh_blobs::api::blobs::AddPathOptions;
@@ -27,6 +29,8 @@ use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::events::{CoreEvent, EventBus, PeerInfo, PeerState, ProgressBatcher, ProgressItem, TransferKind};
+use crate::hello::{Hello, Reply};
+use crate::limits::{Admit, Gate};
 use crate::invite::InviteV1;
 use crate::store::{ShareRecord, ShareState, Store};
 use crate::{CoreError, Node, Result, blocking, id_from_hex, id_to_hex, ierr, now_secs, run_db};
@@ -35,6 +39,8 @@ use crate::{CoreError, Node, Result, blocking, id_from_hex, id_to_hex, ierr, now
 const RECHECK_EVERY: Duration = Duration::from_secs(10);
 const PERSIST_EVERY: Duration = Duration::from_secs(5);
 const MANIFEST_DIR: &str = "share-manifests";
+/// A receiver without traffic for this long is shown as idle.
+const PEER_IDLE_AFTER: Duration = Duration::from_secs(10);
 
 pub(crate) fn share_tag(id: &[u8; 32]) -> String {
     format!("qbl/share/{}", id_to_hex(id))
@@ -195,6 +201,38 @@ pub(crate) async fn load_members(store: &BlobStore, root: Hash) -> Result<HashSe
     Ok(seq.iter().collect())
 }
 
+/// A receiver of a share as seen by the provider.
+pub(crate) struct SharePeer {
+    pub id: EndpointId,
+    /// Bytes per second.
+    pub up_rate: u64,
+    pub state: PeerState,
+}
+
+/// Blob protocol handler that remembers connections so that idle ones can be closed.
+#[derive(Clone)]
+pub(crate) struct BlobsGate {
+    pub store: BlobStore,
+    pub events: EventSender,
+    pub provider: Arc<Provider>,
+}
+
+impl std::fmt::Debug for BlobsGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BlobsGate")
+    }
+}
+
+impl ProtocolHandler for BlobsGate {
+    async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+        let id = conn.stable_id() as u64;
+        self.provider.track(id, conn.clone());
+        iroh_blobs::provider::handle_connection(conn, self.store.clone(), self.events.clone()).await;
+        self.provider.untrack(id);
+        Ok(())
+    }
+}
+
 pub(crate) fn state_name(state: &ShareState) -> (&'static str, Option<String>) {
     match state {
         ShareState::Preparing { .. } => ("Preparing", None),
@@ -218,6 +256,57 @@ struct Live {
     dirty: bool,
 }
 
+/// A blob connection of a receiver.
+struct Conn {
+    peer: Option<EndpointId>,
+    /// Kept to close the connection when it idles (set by [`BlobsGate`]).
+    handle: Option<Connection>,
+    last_active: Instant,
+    sent: u64,
+    last_sent: u64,
+    rate: u64,
+}
+
+impl Conn {
+    fn new(peer: Option<EndpointId>) -> Self {
+        Self {
+            peer,
+            handle: None,
+            last_active: Instant::now(),
+            sent: 0,
+            last_sent: 0,
+            rate: 0,
+        }
+    }
+}
+
+/// Limits from the settings (hot-updated).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConnLimits {
+    /// 0 = unlimited.
+    pub max_connections_total: u32,
+    /// 0 = unlimited.
+    pub max_peers_per_share: u32,
+    pub idle_disconnect: Duration,
+}
+
+impl Default for ConnLimits {
+    fn default() -> Self {
+        Self {
+            max_connections_total: 0,
+            max_peers_per_share: 0,
+            idle_disconnect: Duration::from_secs(5 * 60),
+        }
+    }
+}
+
+/// Outcome of a blob request check.
+enum Verdict {
+    Serve,
+    Denied,
+    Busy,
+}
+
 #[derive(Default)]
 struct State {
     shares: HashMap<Hash, Live>,
@@ -225,7 +314,23 @@ struct State {
     members: HashMap<Hash, Hash>,
     /// (connection, request) -> root.
     requests: HashMap<(u64, u64), Hash>,
-    conns: HashMap<u64, EndpointId>,
+    conns: HashMap<u64, Conn>,
+    gate: Gate,
+    /// Nicknames learned through `qbl/hello`.
+    nicknames: HashMap<EndpointId, String>,
+    limits: ConnLimits,
+    nickname: String,
+}
+
+impl State {
+    /// Distinct peers with an open connection that requested `root`.
+    fn active_peers(&self, root: Hash) -> HashSet<EndpointId> {
+        self.requests
+            .iter()
+            .filter(|(_, r)| **r == root)
+            .filter_map(|((conn, _), _)| self.conns.get(conn).and_then(|c| c.peer))
+            .collect()
+    }
 }
 
 /// Provider-side state: which hashes may be served, upload counters.
@@ -269,10 +374,9 @@ impl Provider {
             while let Some(msg) = rx.recv().await {
                 match msg {
                     ProviderMessage::ClientConnected(m) => {
-                        if let Some(id) = m.endpoint_id {
-                            this.lock().conns.insert(m.connection_id, id);
-                        }
-                        m.tx.send(Ok(())).await.ok();
+                        let admitted = this.on_connected(m.connection_id, m.endpoint_id);
+                        let answer = if admitted { Ok(()) } else { Err(AbortReason::RateLimited) };
+                        m.tx.send(answer).await.ok();
                     }
                     ProviderMessage::ConnectionClosed(m) => {
                         let mut st = this.lock();
@@ -282,10 +386,14 @@ impl Provider {
                     ProviderMessage::GetRequestReceived(m) => {
                         let this = this.clone();
                         tokio::spawn(async move {
-                            let ok = this
+                            let verdict = this
                                 .authorize(m.connection_id, m.request_id, m.request.hash)
                                 .await;
-                            let answer = if ok { Ok(()) } else { Err(AbortReason::Permission) };
+                            let answer = match verdict {
+                                Verdict::Serve => Ok(()),
+                                Verdict::Denied => Err(AbortReason::Permission),
+                                Verdict::Busy => Err(AbortReason::RateLimited),
+                            };
                             m.tx.send(answer).await.ok();
                         });
                     }
@@ -300,8 +408,93 @@ impl Provider {
         tx
     }
 
+    pub(crate) fn set_limits(&self, limits: ConnLimits) {
+        self.lock().limits = limits;
+    }
+
+    pub(crate) fn set_nickname(&self, nickname: &str) {
+        self.lock().nickname = nickname.to_owned();
+    }
+
+    pub(crate) fn nickname_of(&self, peer: &EndpointId) -> Option<String> {
+        self.lock().nicknames.get(peer).cloned()
+    }
+
+    pub(crate) fn remember_nickname(&self, peer: EndpointId, nickname: &str) {
+        let nick: String = nickname.chars().take(64).collect();
+        self.lock().nicknames.insert(peer, nick);
+    }
+
+    /// Global connection limit: a peer that is already connected may open more.
+    fn on_connected(&self, conn: u64, peer: Option<EndpointId>) -> bool {
+        let mut st = self.lock();
+        let max = st.limits.max_connections_total;
+        if max > 0 {
+            // The entry of this very connection may exist already (see `track`).
+            let others: HashSet<EndpointId> = st
+                .conns
+                .iter()
+                .filter(|(id, _)| **id != conn)
+                .filter_map(|(_, c)| c.peer)
+                .filter(|p| Some(*p) != peer)
+                .collect();
+            let known = peer.is_some_and(|p| {
+                st.conns
+                    .iter()
+                    .any(|(id, c)| *id != conn && c.peer == Some(p))
+            });
+            if !known && others.len() >= max as usize {
+                return false;
+            }
+        }
+        let handle = st.conns.remove(&conn).and_then(|c| c.handle);
+        let mut entry = Conn::new(peer);
+        entry.handle = handle;
+        st.conns.insert(conn, entry);
+        true
+    }
+
+    /// `qbl/hello` from `peer`.
+    pub(crate) fn on_hello(&self, peer: EndpointId, hello: &Hello) -> Reply {
+        self.remember_nickname(peer, &hello.nickname);
+        let mut st = self.lock();
+        let nickname = st.nickname.clone();
+        let Some(root) = hello.root.map(Hash::from_bytes) else {
+            return Reply::Welcome { nickname };
+        };
+        let served = st
+            .shares
+            .get(&root)
+            .is_some_and(|l| l.rec.state == ShareState::Active);
+        if !served {
+            return Reply::NotServed { nickname };
+        }
+        let active = st.active_peers(root);
+        let max = st.limits.max_peers_per_share;
+        match st.gate.admit(root, peer, &active, max, Instant::now()) {
+            Admit::Welcome => Reply::Welcome { nickname },
+            Admit::Busy(queue_pos) => Reply::Busy { nickname, queue_pos },
+        }
+    }
+
+    /// Called by [`BlobsGate`] for every accepted blob connection.
+    fn track(&self, conn: u64, handle: Connection) {
+        let mut st = self.lock();
+        let peer = Some(handle.remote_id());
+        st.conns
+            .entry(conn)
+            .or_insert_with(|| Conn::new(peer))
+            .handle = Some(handle);
+    }
+
+    fn untrack(&self, conn: u64) {
+        let mut st = self.lock();
+        st.conns.remove(&conn);
+        st.requests.retain(|(c, _), _| *c != conn);
+    }
+
     /// Decides whether a request for `hash` is served and remembers it for statistics.
-    async fn authorize(&self, conn: u64, request: u64, hash: Hash) -> bool {
+    async fn authorize(&self, conn: u64, request: u64, hash: Hash) -> Verdict {
         let (root, recheck) = {
             let mut st = self.lock();
             let root = if st.shares.contains_key(&hash) {
@@ -309,14 +502,26 @@ impl Provider {
             } else if let Some(root) = st.members.get(&hash) {
                 *root
             } else {
-                return false;
+                return Verdict::Denied;
             };
-            let Some(live) = st.shares.get_mut(&root) else {
-                return false;
-            };
-            if live.rec.state != ShareState::Active {
-                return false;
+            match st.shares.get(&root) {
+                Some(live) if live.rec.state == ShareState::Active => {}
+                _ => return Verdict::Denied,
             }
+            if let Some(peer) = st.conns.get(&conn).and_then(|c| c.peer) {
+                let active = st.active_peers(root);
+                let max = st.limits.max_peers_per_share;
+                if !st.gate.may_request(root, peer, &active, max, Instant::now()) {
+                    return Verdict::Busy;
+                }
+                st.gate.activated(root, peer);
+            }
+            if let Some(c) = st.conns.get_mut(&conn) {
+                c.last_active = Instant::now();
+            }
+            let Some(live) = st.shares.get_mut(&root) else {
+                return Verdict::Denied;
+            };
             let recheck = if !live.stamps.is_empty() && live.last_check.elapsed() >= RECHECK_EVERY {
                 live.last_check = Instant::now();
                 Some(live.stamps.clone())
@@ -332,15 +537,19 @@ impl Provider {
             if let Err(reason) = verdict {
                 self.set_state(&root.as_bytes().to_owned(), ShareState::Error { reason })
                     .await;
-                return false;
+                return Verdict::Denied;
             }
         }
         self.lock().requests.insert((conn, request), root);
-        true
+        Verdict::Serve
     }
 
     fn on_sent(&self, conn: u64, request: u64, size: u64) {
         let mut st = self.lock();
+        if let Some(c) = st.conns.get_mut(&conn) {
+            c.sent += size;
+            c.last_active = Instant::now();
+        }
         let Some(root) = st.requests.get(&(conn, request)).copied() else {
             return;
         };
@@ -387,6 +596,7 @@ impl Provider {
         let mut st = self.lock();
         st.members.retain(|_, r| *r != root);
         st.requests.retain(|_, r| *r != root);
+        st.gate.forget_share(root);
         st.shares.remove(&root).map(|l| l.rec)
     }
 
@@ -405,16 +615,40 @@ impl Provider {
             .map(|l| l.rec.uploaded_bytes)
     }
 
-    pub(crate) fn peers(&self, id: &[u8; 32]) -> Vec<EndpointId> {
+    /// Receivers of a share: connected ones (with upload rate and idle flag), then the queue.
+    pub(crate) fn peers(&self, id: &[u8; 32]) -> Vec<SharePeer> {
         let root = Hash::from_bytes(*id);
         let st = self.lock();
-        let mut seen = HashSet::new();
-        st.requests
-            .iter()
-            .filter(|(_, r)| **r == root)
-            .filter_map(|((conn, _), _)| st.conns.get(conn).copied())
-            .filter(|id| seen.insert(*id))
-            .collect()
+        let now = Instant::now();
+        let mut by_peer: HashMap<EndpointId, SharePeer> = HashMap::new();
+        for ((conn, _), r) in &st.requests {
+            if *r != root {
+                continue;
+            }
+            let Some(c) = st.conns.get(conn) else { continue };
+            let Some(peer) = c.peer else { continue };
+            let e = by_peer.entry(peer).or_insert(SharePeer {
+                id: peer,
+                up_rate: 0,
+                state: PeerState::Idle,
+            });
+            e.up_rate += c.rate;
+            if now.duration_since(c.last_active) < PEER_IDLE_AFTER {
+                e.state = PeerState::Active;
+            }
+        }
+        let mut out: Vec<SharePeer> = by_peer.into_values().collect();
+        out.sort_by_key(|p| p.id);
+        for peer in st.gate.queued(root, now) {
+            if !out.iter().any(|p| p.id == peer) {
+                out.push(SharePeer {
+                    id: peer,
+                    up_rate: 0,
+                    state: PeerState::Queued,
+                });
+            }
+        }
+        out
     }
 
     /// Changes the state of a served share, persists it and notifies the UI.
@@ -468,6 +702,18 @@ impl Provider {
         let mut to_persist = Vec::new();
         {
             let mut st = self.lock();
+            let idle_limit = st.limits.idle_disconnect;
+            let now = Instant::now();
+            for c in st.conns.values_mut() {
+                c.rate = c.sent.saturating_sub(c.last_sent);
+                c.last_sent = c.sent;
+                if now.duration_since(c.last_active) >= idle_limit {
+                    if let Some(h) = c.handle.take() {
+                        tracing::debug!("closing an idle connection of {:?}", c.peer);
+                        h.close(0u32.into(), b"idle");
+                    }
+                }
+            }
             let mut peers: HashMap<Hash, HashSet<u64>> = HashMap::new();
             for ((conn, _), root) in &st.requests {
                 peers.entry(*root).or_default().insert(*conn);
@@ -627,6 +873,7 @@ impl Node {
         inner.provider.remove(&id);
         inner.provider.insert(rec.clone(), members, scan.files, true);
         inner.provider.emit_state(&id, &ShareState::Active);
+        inner.swarm.join(id, self.endpoint_id(), Vec::new()).await;
         Ok(rec)
     }
 
@@ -701,6 +948,11 @@ impl Node {
             return Ok(());
         }
         self.inner.provider.remove(&rec.id);
+        // Tell the swarm before leaving it; give the message a moment to spread.
+        self.inner.swarm.join(rec.id, self.endpoint_id(), Vec::new()).await;
+        self.inner.swarm.broadcast_stopped(&rec.id).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.inner.swarm.leave(&rec.id).await;
         self.inner
             .blobs
             .tags()
@@ -776,7 +1028,9 @@ impl Node {
             }
             let saved = rec.clone();
             inner.db(move |db| db.put_share(&saved)).await?;
+            let id = rec.id;
             inner.provider.insert(rec, members, stamps, true);
+            inner.swarm.join(id, self.endpoint_id(), Vec::new()).await;
         }
         Ok(())
     }
@@ -784,16 +1038,17 @@ impl Node {
     /// Peers currently fetching a share (for `peers_of`).
     pub(crate) async fn share_peers(&self, id: &[u8; 32]) -> Vec<PeerInfo> {
         let mut out = Vec::new();
-        for peer in self.inner.provider.peers(id) {
+        let provider = &self.inner.provider;
+        for peer in provider.peers(id) {
             out.push(PeerInfo {
-                endpoint_id: peer.to_string(),
-                nickname: None,
-                conn_type: crate::conn_type(&self.inner, peer).await,
+                endpoint_id: peer.id.to_string(),
+                nickname: provider.nickname_of(&peer.id),
+                conn_type: crate::conn_type(&self.inner, peer.id).await,
                 rtt_ms: None,
                 down_rate: 0,
-                up_rate: 0,
+                up_rate: peer.up_rate,
                 progress: None,
-                state: PeerState::Active,
+                state: peer.state,
             });
         }
         out

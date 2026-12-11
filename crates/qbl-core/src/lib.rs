@@ -6,13 +6,16 @@
 pub mod download;
 pub mod error;
 pub mod events;
+pub(crate) mod hello;
 pub mod identity;
 pub mod invite;
 pub mod limits;
 pub mod net;
+pub(crate) mod sealed;
 pub mod settings;
 pub mod share;
 pub mod store;
+pub(crate) mod swarm;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -55,6 +58,8 @@ pub struct NodeConfig {
     pub bind_addrs: Vec<SocketAddr>,
     /// Address lookup shared between nodes in tests; addresses from invites are added to it.
     pub memory_lookup: Option<MemoryLookup>,
+    /// Overrides `idle_disconnect_min` of the settings (tests: a second).
+    pub idle_disconnect: Option<Duration>,
 }
 
 impl NodeConfig {
@@ -65,6 +70,7 @@ impl NodeConfig {
             relay: None,
             bind_addrs: Vec::new(),
             memory_lookup: None,
+            idle_disconnect: None,
         }
     }
 }
@@ -81,6 +87,8 @@ pub(crate) struct DownloadRuntime {
     pub cancel: CancellationToken,
     /// Live number of downloaded bytes (the database is updated less often).
     pub done: Arc<AtomicU64>,
+    /// Position in a provider queue while `Queued`, 0 otherwise.
+    pub queue_pos: Arc<std::sync::atomic::AtomicU32>,
     pub handle: Option<JoinHandle<()>>,
 }
 
@@ -103,6 +111,10 @@ pub(crate) struct Inner {
     pub tasks: TaskTracker,
     pub downloads: Mutex<HashMap<[u8; 32], DownloadRuntime>>,
     pub closed: AtomicBool,
+    pub swarm: swarm::Swarm,
+    /// Share/download open in the UI: its peers are pushed every second.
+    pub watched: Mutex<Option<[u8; 32]>>,
+    pub idle_override: Option<Duration>,
 }
 
 impl Inner {
@@ -119,6 +131,26 @@ impl Inner {
         self.settings
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Applies the connection limits of the current settings to the provider.
+    pub(crate) fn apply_limits(&self) {
+        let s = self.settings();
+        self.provider.set_limits(share::ConnLimits {
+            max_connections_total: s.max_connections_total,
+            max_peers_per_share: s.max_peers_per_share,
+            idle_disconnect: self
+                .idle_override
+                .unwrap_or(Duration::from_secs(u64::from(s.idle_disconnect_min.max(1)) * 60)),
+        });
+    }
+
+    pub(crate) fn nickname(&self) -> String {
+        self.identity
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nickname
             .clone()
     }
 
@@ -191,6 +223,7 @@ impl Node {
             relay,
             bind_addrs,
             memory_lookup,
+            idle_disconnect,
         } = cfg;
 
         let (identity, settings, db) = {
@@ -227,12 +260,23 @@ impl Node {
         let mut net_cfg = NetConfig::new(identity.secret_key.clone(), relay.clone());
         net_cfg.n0_discovery = !matches!(relay, RelayChoice::Disabled);
         net_cfg.bind_addrs = bind_addrs;
+        provider.set_nickname(&identity.nickname);
+        let gate = share::BlobsGate {
+            store: blobs.as_ref().clone(),
+            events,
+            provider: provider.clone(),
+        };
         let net = Net::builder(net_cfg)
-            .blobs(&blobs, Some(events))
+            .accept(iroh_blobs::ALPN, gate)
+            .accept(hello::ALPN, hello::HelloHandler {
+                provider: provider.clone(),
+            })
             .memory_lookup(lookup.clone())
             .bind()
             .await?;
         let endpoint = net.endpoint().clone();
+        let (swarm, swarm_events) =
+            swarm::Swarm::new(net.gossip().clone(), identity.secret_key.clone());
 
         let inner = Arc::new(Inner {
             data_dir,
@@ -251,8 +295,13 @@ impl Node {
             tasks: TaskTracker::new(),
             downloads: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            swarm,
+            watched: Mutex::new(None),
+            idle_override: idle_disconnect,
         });
+        inner.apply_limits();
         let node = Node { inner };
+        node.spawn_swarm_events(swarm_events);
         node.restore_shares().await?;
         node.restore_downloads().await?;
         node.spawn_background();
@@ -268,6 +317,7 @@ impl Node {
         inner.cancel.cancel();
         inner.tasks.close();
         inner.tasks.wait().await;
+        inner.swarm.shutdown().await;
         inner.provider.flush().await;
         if let Err(e) = inner.net.close().await {
             tracing::warn!("network shutdown: {e}");
@@ -319,6 +369,7 @@ impl Node {
             .identity
             .write()
             .unwrap_or_else(PoisonError::into_inner) = identity;
+        self.inner.provider.set_nickname(&self.inner.nickname());
         Ok(self.identity())
     }
 
@@ -336,11 +387,55 @@ impl Node {
             .settings
             .write()
             .unwrap_or_else(PoisonError::into_inner) = settings.clone();
+        self.inner.apply_limits();
         Ok(settings)
     }
 
     pub fn net_status(&self) -> NetStatus {
         self.inner.net.net_status()
+    }
+
+    /// The share/download open in the UI (`peers_watch`); `None` = none.
+    pub fn watch_peers(&self, id: Option<&str>) -> Result<()> {
+        let id = id.map(id_from_hex).transpose()?;
+        *self.inner.watched.lock().unwrap_or_else(PoisonError::into_inner) = id;
+        Ok(())
+    }
+
+    /// Test hook: broadcasts a `Stopped` for `id` signed with *this* node's key, which is
+    /// a forgery unless this node is the original sender.
+    #[doc(hidden)]
+    pub async fn debug_broadcast_stopped(&self, id: &str) -> Result<()> {
+        let id = id_from_hex(id)?;
+        let key = self
+            .inner
+            .identity
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .secret_key
+            .clone();
+        self.inner
+            .swarm
+            .broadcast_raw(&id, &swarm::Msg::stopped(&id, &key))
+            .await;
+        Ok(())
+    }
+
+    /// Reacts to signed `Stopped` messages: a seed stops serving, its files stay.
+    fn spawn_swarm_events(&self, mut rx: tokio::sync::mpsc::UnboundedReceiver<swarm::SwarmEvent>) {
+        let node = self.clone();
+        self.inner.tasks.spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    _ = node.inner.cancel.cancelled() => break,
+                    ev = rx.recv() => ev,
+                };
+                match ev {
+                    Some(swarm::SwarmEvent::Stopped(id)) => node.stop_seeding(id).await,
+                    None => break,
+                }
+            }
+        });
     }
 
     /// How we reach `id` at the moment.
@@ -363,6 +458,19 @@ impl Node {
                 }
                 inner.provider.tick().await;
                 n = n.wrapping_add(1);
+                if n % 30 == 0 {
+                    inner.swarm.announce().await;
+                }
+                let watched = *inner.watched.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(id) = watched {
+                    let node = Node { inner: inner.clone() };
+                    if let Ok(peers) = node.peers_of(&id_to_hex(&id)).await {
+                        inner.bus.emit(CoreEvent::PeersUpdate {
+                            id: id_to_hex(&id),
+                            peers,
+                        });
+                    }
+                }
                 if n % 2 == 0 {
                     let status = inner.net.net_status();
                     if last_status.as_ref() != Some(&status) {

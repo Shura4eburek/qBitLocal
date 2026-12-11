@@ -2,13 +2,14 @@
 //!
 //! - topic = `blake3("qbl/share" || root)`, messages sealed with a key derived from the
 //!   root, so only holders of the invite can read or write them;
-//! - a newcomer asks `Want`, seeds (receivers with the complete share) answer `Have`
-//!   and repeat it periodically; `Gone` when a seed leaves;
+//! - a newcomer asks `Want`; peers with data answer `Have { have_bytes }` and repeat it
+//!   periodically: seeds with the complete share and receivers still downloading (they
+//!   serve the verified part they already have); `Gone` when a peer leaves;
 //! - `Stopped` is signed by the original sender (the first provider of the invite):
-//!   seeds stop serving the share, their files stay. A seed that was offline while the
-//!   sender stopped the share does not learn about it (known limitation).
+//!   seeds stop serving the share, their files stay. A seed that was offline at that
+//!   moment learns it later from the sender through `qbl/hello` (`Reply::Stopped`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
@@ -62,9 +63,14 @@ impl Msg {
     pub(crate) fn stopped(root: &[u8; 32], key: &SecretKey) -> Self {
         Msg::Stopped {
             root_hash: *root,
-            signature: key.sign(&stopped_payload(root)).to_bytes().to_vec(),
+            signature: stopped_signature(root, key),
         }
     }
+}
+
+/// Signature of the original sender that `root` is stopped.
+pub(crate) fn stopped_signature(root: &[u8; 32], key: &SecretKey) -> Vec<u8> {
+    key.sign(&stopped_payload(root)).to_bytes().to_vec()
 }
 
 /// `Stopped` for `root` with a valid signature of `origin`.
@@ -93,9 +99,10 @@ pub(crate) enum SwarmEvent {
 struct Topic {
     sender: GossipSender,
     origin: EndpointId,
-    /// `Some(bytes)` while we serve the complete share to the swarm.
+    /// `Some(bytes)` while we serve (a part of) the share to the swarm.
     seeding: Option<u64>,
-    providers: HashSet<EndpointId>,
+    /// Peers with data and how much they have.
+    providers: HashMap<EndpointId, u64>,
     changed: Arc<Notify>,
     task: JoinHandle<()>,
 }
@@ -162,7 +169,7 @@ impl Swarm {
                     sender: sender.clone(),
                     origin,
                     seeding: None,
-                    providers: HashSet::new(),
+                    providers: HashMap::new(),
                     changed: Arc::new(Notify::new()),
                     task,
                 },
@@ -192,13 +199,32 @@ impl Swarm {
         let _ = sender.broadcast(msg.seal(root)).await;
     }
 
-    /// Seeds announced in the topic (without the invite providers).
+    /// Peers with data announced in the topic (without the invite providers), the ones
+    /// with the most data first.
     pub(crate) fn providers(&self, root: &[u8; 32]) -> Vec<EndpointId> {
-        self.shared
+        let mut list: Vec<(EndpointId, u64)> = self
+            .shared
             .lock()
             .get(root)
-            .map(|t| t.providers.iter().copied().collect())
-            .unwrap_or_default()
+            .map(|t| t.providers.iter().map(|(id, have)| (*id, *have)).collect())
+            .unwrap_or_default();
+        list.sort_by_key(|(_, have)| std::cmp::Reverse(*have));
+        list.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Adds peers found elsewhere (rendezvous) to the topic of `root`.
+    pub(crate) async fn add_peers(&self, root: &[u8; 32], peers: Vec<EndpointId>) {
+        let me = self.shared.me;
+        let peers: Vec<EndpointId> = peers.into_iter().filter(|p| *p != me).collect();
+        let sender = self.shared.lock().get(root).map(|t| t.sender.clone());
+        if let (Some(sender), false) = (sender, peers.is_empty()) {
+            let _ = sender.join_peers(peers).await;
+        }
+    }
+
+    /// Whether we announce data for `root`.
+    pub(crate) fn is_seeding(&self, root: &[u8; 32]) -> bool {
+        self.shared.lock().get(root).is_some_and(|t| t.seeding.is_some())
     }
 
     /// Fires when the set of seeds of `root` grows.
@@ -312,7 +338,7 @@ async fn reannounce(shared: &Shared, root: &[u8; 32]) {
 async fn handle(shared: &Shared, root: &[u8; 32], msg: Msg) {
     match &msg {
         Msg::Want { .. } => reannounce(shared, root).await,
-        Msg::Have { endpoint_id, .. } => {
+        Msg::Have { endpoint_id, have_bytes } => {
             let Ok(id) = EndpointId::from_bytes(endpoint_id) else {
                 return;
             };
@@ -321,9 +347,10 @@ async fn handle(shared: &Shared, root: &[u8; 32], msg: Msg) {
             }
             let mut topics = shared.lock();
             if let Some(t) = topics.get_mut(root)
-                && t.providers.insert(id) {
-                    t.changed.notify_one();
-                }
+                && t.providers.insert(id, *have_bytes).is_none()
+            {
+                t.changed.notify_one();
+            }
         }
         Msg::Gone { endpoint_id } => {
             if let Ok(id) = EndpointId::from_bytes(endpoint_id)

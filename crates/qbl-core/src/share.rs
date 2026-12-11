@@ -207,6 +207,8 @@ pub(crate) struct SharePeer {
     /// Bytes per second.
     pub up_rate: u64,
     pub state: PeerState,
+    /// 0.0..=1.0: what the peer had when it said hello plus what we sent since.
+    pub progress: Option<f32>,
 }
 
 /// Blob protocol handler that remembers connections so that idle ones can be closed.
@@ -227,7 +229,12 @@ impl ProtocolHandler for BlobsGate {
     async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
         let id = conn.stable_id() as u64;
         self.provider.track(id, conn.clone());
-        iroh_blobs::provider::handle_connection(conn, self.store.clone(), self.events.clone()).await;
+        // A peer that asked for a share we are still downloading gets our partial copy.
+        let store = self
+            .provider
+            .store_for(&conn.remote_id())
+            .unwrap_or_else(|| self.store.clone());
+        iroh_blobs::provider::handle_connection(conn, store, self.events.clone()).await;
         self.provider.untrack(id);
         Ok(())
     }
@@ -320,6 +327,16 @@ struct State {
     nicknames: HashMap<EndpointId, String>,
     limits: ConnLimits,
     nickname: String,
+    /// Downloads in progress served to the swarm from their own store.
+    partial: HashMap<Hash, BlobStore>,
+    /// The share each peer asked about last (routes its blob connection).
+    hello_root: HashMap<EndpointId, Hash>,
+    /// Shares we stopped as the original sender (proof for late seeds).
+    stopped: HashSet<Hash>,
+    /// Bytes sent per (peer, share).
+    sent_by: HashMap<(EndpointId, Hash), u64>,
+    /// (bytes the peer had at hello, `sent_by` at that moment).
+    peer_base: HashMap<(EndpointId, Hash), (u64, u64)>,
 }
 
 impl State {
@@ -427,6 +444,46 @@ impl Provider {
         self.lock().nickname = nickname.to_owned();
     }
 
+    /// Serves the partial copy of a download in progress to the swarm.
+    pub(crate) fn serve_partial(&self, root: &[u8; 32], store: BlobStore) {
+        self.lock().partial.insert(Hash::from_bytes(*root), store);
+    }
+
+    pub(crate) fn unserve_partial(&self, root: &[u8; 32]) {
+        self.lock().partial.remove(&Hash::from_bytes(*root));
+    }
+
+    /// Store for the blob connection of `peer`: the partial copy when the share it asked
+    /// about is a download in progress here (and not served completely).
+    fn store_for(&self, peer: &EndpointId) -> Option<BlobStore> {
+        let st = self.lock();
+        let root = st.hello_root.get(peer)?;
+        if st.shares.contains_key(root) {
+            return None;
+        }
+        st.partial.get(root).cloned()
+    }
+
+    /// Roots we serve completely (active shares and seeds) or partially.
+    pub(crate) fn served_roots(&self) -> Vec<[u8; 32]> {
+        let st = self.lock();
+        st.shares
+            .iter()
+            .filter(|(_, l)| l.rec.state == ShareState::Active)
+            .map(|(h, _)| *h.as_bytes())
+            .chain(st.partial.keys().map(|h| *h.as_bytes()))
+            .collect()
+    }
+
+    /// We stopped `root` as its original sender.
+    pub(crate) fn is_stopped(&self, root: &[u8; 32]) -> bool {
+        self.lock().stopped.contains(&Hash::from_bytes(*root))
+    }
+
+    pub(crate) fn mark_stopped(&self, root: &[u8; 32]) {
+        self.lock().stopped.insert(Hash::from_bytes(*root));
+    }
+
     pub(crate) fn nickname_of(&self, peer: &EndpointId) -> Option<String> {
         self.lock().nicknames.get(peer).cloned()
     }
@@ -473,10 +530,14 @@ impl Provider {
         let Some(root) = hello.root.map(Hash::from_bytes) else {
             return Reply::Welcome { nickname };
         };
+        st.hello_root.insert(peer, root);
+        let sent = st.sent_by.get(&(peer, root)).copied().unwrap_or(0);
+        st.peer_base.insert((peer, root), (hello.have, sent));
         let served = st
             .shares
             .get(&root)
-            .is_some_and(|l| l.rec.state == ShareState::Active);
+            .is_some_and(|l| l.rec.state == ShareState::Active)
+            || st.partial.contains_key(&root);
         if !served {
             return Reply::NotServed { nickname };
         }
@@ -508,7 +569,8 @@ impl Provider {
     async fn authorize(&self, conn: u64, request: u64, hash: Hash) -> Verdict {
         let (root, recheck) = {
             let mut st = self.lock();
-            let root = if st.shares.contains_key(&hash) {
+            let partial = !st.shares.contains_key(&hash) && st.partial.contains_key(&hash);
+            let root = if st.shares.contains_key(&hash) || partial {
                 hash
             } else if let Some(root) = st.members.get(&hash) {
                 *root
@@ -517,6 +579,7 @@ impl Provider {
             };
             match st.shares.get(&root) {
                 Some(live) if live.rec.state == ShareState::Active => {}
+                _ if partial => {}
                 _ => return Verdict::Denied,
             }
             if let Some(peer) = st.conns.get(&conn).and_then(|c| c.peer) {
@@ -531,7 +594,9 @@ impl Provider {
                 c.last_active = Instant::now();
             }
             let Some(live) = st.shares.get_mut(&root) else {
-                return Verdict::Denied;
+                // A partial download: no source files to recheck.
+                st.requests.insert((conn, request), root);
+                return Verdict::Serve;
             };
             let recheck = if !live.stamps.is_empty() && live.last_check.elapsed() >= RECHECK_EVERY {
                 live.last_check = Instant::now();
@@ -564,6 +629,9 @@ impl Provider {
         let Some(root) = st.requests.get(&(conn, request)).copied() else {
             return;
         };
+        if let Some(peer) = st.conns.get(&conn).and_then(|c| c.peer) {
+            *st.sent_by.entry((peer, root)).or_default() += size;
+        }
         if let Some(live) = st.shares.get_mut(&root) {
             live.rec.uploaded_bytes += size;
             live.dirty = true;
@@ -581,6 +649,7 @@ impl Provider {
         let root = Hash::from_bytes(rec.id);
         let now = Instant::now();
         let mut st = self.lock();
+        st.stopped.remove(&root);
         for m in members {
             st.members.insert(m, root);
         }
@@ -631,6 +700,16 @@ impl Provider {
         let root = Hash::from_bytes(*id);
         let st = self.lock();
         let now = Instant::now();
+        let total = st.shares.get(&root).map_or(0, |l| l.rec.total_size);
+        let progress = |peer: EndpointId| -> Option<f32> {
+            if total == 0 {
+                return None;
+            }
+            let (have, base) = st.peer_base.get(&(peer, root)).copied()?;
+            let sent = st.sent_by.get(&(peer, root)).copied().unwrap_or(0);
+            let got = have.saturating_add(sent.saturating_sub(base));
+            Some((got as f64 / total as f64).min(1.0) as f32)
+        };
         let mut by_peer: HashMap<EndpointId, SharePeer> = HashMap::new();
         for ((conn, _), r) in &st.requests {
             if *r != root {
@@ -642,6 +721,7 @@ impl Provider {
                 id: peer,
                 up_rate: 0,
                 state: PeerState::Idle,
+                progress: progress(peer),
             });
             e.up_rate += c.rate;
             if now.duration_since(c.last_active) < PEER_IDLE_AFTER {
@@ -656,6 +736,7 @@ impl Provider {
                     id: peer,
                     up_rate: 0,
                     state: PeerState::Queued,
+                    progress: progress(peer),
                 });
             }
         }
@@ -884,6 +965,7 @@ impl Node {
         inner.provider.insert(rec.clone(), members, scan.files, true);
         inner.provider.emit_state(&id, &ShareState::Active);
         inner.swarm.join(id, self.endpoint_id(), Vec::new()).await;
+        crate::announce_share(inner, id);
         Ok(rec)
     }
 
@@ -958,6 +1040,7 @@ impl Node {
             return Ok(());
         }
         self.inner.provider.remove(&rec.id);
+        self.inner.provider.mark_stopped(&rec.id);
         // Tell the swarm before leaving it; give the message a moment to spread.
         self.inner.swarm.join(rec.id, self.endpoint_id(), Vec::new()).await;
         self.inner.swarm.broadcast_stopped(&rec.id).await;
@@ -1010,7 +1093,10 @@ impl Node {
         let list = inner.db(|db| db.list_shares()).await?;
         for mut rec in list {
             match rec.state {
-                ShareState::Stopped => continue,
+                ShareState::Stopped => {
+                    inner.provider.mark_stopped(&rec.id);
+                    continue;
+                }
                 ShareState::Preparing { .. } => {
                     rec.state = ShareState::Error {
                         reason: "preparation was interrupted".into(),
@@ -1039,8 +1125,12 @@ impl Node {
             let saved = rec.clone();
             inner.db(move |db| db.put_share(&saved)).await?;
             let id = rec.id;
+            let active = rec.state == ShareState::Active;
             inner.provider.insert(rec, members, stamps, true);
             inner.swarm.join(id, self.endpoint_id(), Vec::new()).await;
+            if active {
+                crate::announce_share(inner, id);
+            }
         }
         Ok(())
     }
@@ -1057,7 +1147,7 @@ impl Node {
                 rtt_ms: None,
                 down_rate: 0,
                 up_rate: peer.up_rate,
-                progress: None,
+                progress: peer.progress,
                 state: peer.state,
             });
         }

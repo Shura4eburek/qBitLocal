@@ -137,3 +137,27 @@ pub async fn start_with_idle(d: &Dirs, lookup: &MemoryLookup, idle: Duration) ->
     lookup.add_endpoint_info(node.endpoint_addr());
     node
 }
+
+/// Starts a node that publishes/looks up share rendezvous records in `rv` (no pkarr).
+pub async fn start_rv(d: &Dirs, lookup: &MemoryLookup, rv: &qbl_core::MemoryRendezvous) -> Node {
+    let mut cfg = NodeConfig::new(&d.data, &d.config);
+    cfg.relay = Some(RelayChoice::Disabled);
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.memory_lookup = Some(lookup.clone());
+    cfg.memory_rendezvous = Some(rv.clone());
+    let node = Node::start(cfg).await.expect("start node");
+    lookup.add_endpoint_info(node.endpoint_addr());
+    node
+}
+
+/// Starts a node with extra config changes (test knobs of `NodeConfig`).
+pub async fn start_with(d: &Dirs, lookup: &MemoryLookup, tweak: impl FnOnce(&mut NodeConfig)) -> Node {
+    let mut cfg = NodeConfig::new(&d.data, &d.config);
+    cfg.relay = Some(RelayChoice::Disabled);
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.memory_lookup = Some(lookup.clone());
+    tweak(&mut cfg);
+    let node = Node::start(cfg).await.expect("start node");
+    lookup.add_endpoint_info(node.endpoint_addr());
+    node
+}

@@ -19,7 +19,8 @@ async fn second_receiver_waits_in_queue() {
     let tmp = tempfile::tempdir().unwrap();
     let lookup = MemoryLookup::new();
     let a = start(&dirs(tmp.path(), "a"), &lookup, None).await;
-    let b = start(&dirs(tmp.path(), "b"), &lookup, None).await;
+    // B does not serve its partial copy (T066): only A's slot matters here.
+    let b = start_with(&dirs(tmp.path(), "b"), &lookup, |c| c.serve_partial = false).await;
     let c = start(&dirs(tmp.path(), "c"), &lookup, None).await;
     // Only the sender may serve: receivers do not seed in this test.
     for n in [&b, &c] {

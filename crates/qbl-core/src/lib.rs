@@ -11,6 +11,7 @@ pub mod identity;
 pub mod invite;
 pub mod limits;
 pub mod net;
+pub(crate) mod rendezvous;
 pub mod room;
 pub(crate) mod sealed;
 pub mod settings;
@@ -37,6 +38,7 @@ use tokio_util::task::TaskTracker;
 pub use error::{CoreError, Result};
 pub use events::{CoreEvent, PeerInfo, ProgressItem, TransferKind};
 pub use net::{NetStatus, RelayChoice};
+pub use rendezvous::MemoryRendezvous;
 pub use settings::Settings;
 
 use events::{EventBus, ProgressBatcher};
@@ -61,6 +63,12 @@ pub struct NodeConfig {
     pub memory_lookup: Option<MemoryLookup>,
     /// Overrides `idle_disconnect_min` of the settings (tests: a second).
     pub idle_disconnect: Option<Duration>,
+    /// Rendezvous shared between in-process nodes instead of pkarr (tests).
+    pub memory_rendezvous: Option<MemoryRendezvous>,
+    /// Serve the verified part of downloads in progress to the swarm (tests can turn it off).
+    pub serve_partial: bool,
+    /// Free disk space reported instead of the real one (tests).
+    pub free_space: Option<Arc<AtomicU64>>,
 }
 
 impl NodeConfig {
@@ -72,6 +80,9 @@ impl NodeConfig {
             bind_addrs: Vec::new(),
             memory_lookup: None,
             idle_disconnect: None,
+            memory_rendezvous: None,
+            serve_partial: true,
+            free_space: None,
         }
     }
 }
@@ -97,6 +108,10 @@ pub(crate) struct DownloadRuntime {
 pub(crate) type PausedEntry = (bool, [u8; 32]);
 
 pub(crate) struct Inner {
+    /// See [`NodeConfig::serve_partial`].
+    pub serve_partial: bool,
+    /// See [`NodeConfig::free_space`].
+    pub free_space: Option<Arc<AtomicU64>>,
     pub data_dir: PathBuf,
     pub config_dir: PathBuf,
     pub identity: RwLock<Identity>,
@@ -127,6 +142,8 @@ pub(crate) struct Inner {
     /// Transfers paused by [`Node::pause_all`], resumed by [`Node::resume_all`]:
     /// (is_share, id).
     pub paused_all: Mutex<Option<Vec<PausedEntry>>>,
+    /// Rendezvous records of rooms and shares; `None` without network (tests).
+    pub rendezvous: Option<Arc<rendezvous::Rendezvous>>,
 }
 
 impl Inner {
@@ -196,6 +213,24 @@ where
         .map_err(|e| CoreError::Internal(format!("blocking task: {e}")))?
 }
 
+/// Puts this node into the rendezvous record of a share, in background (T067): lets
+/// receivers find seeds when the original sender is offline.
+pub(crate) fn announce_share(inner: &Arc<Inner>, root: [u8; 32]) {
+    let Some(r) = inner.rendezvous.clone() else {
+        return;
+    };
+    let me = inner.endpoint.id();
+    tokio::spawn(async move {
+        r.announce(&rendezvous::Spot::share(&root), me, &[]).await;
+    });
+}
+
+/// Background ticks (seconds) between re-announcements of served shares.
+const SHARE_ANNOUNCE_EVERY: u32 = 10 * 60;
+/// Background ticks between the checks that the senders of our seeds did not stop them;
+/// the first one runs 10 s after start.
+const STOPPED_CHECK_EVERY: u32 = 5 * 60;
+
 /// Gap between background ticks that means the computer slept.
 const WAKE_GAP: Duration = Duration::from_secs(10);
 
@@ -241,6 +276,9 @@ impl Node {
             bind_addrs,
             memory_lookup,
             idle_disconnect,
+            memory_rendezvous,
+            serve_partial,
+            free_space,
         } = cfg;
 
         let (identity, settings, db) = {
@@ -284,11 +322,16 @@ impl Node {
             provider: provider.clone(),
         };
         let sync_backend = Arc::new(room::LateBackend::default());
-        let rendezvous = !matches!(relay, RelayChoice::Disabled);
+        let rendezvous = match memory_rendezvous {
+            Some(m) => Some(Arc::new(rendezvous::Rendezvous::Memory(m))),
+            None if matches!(relay, RelayChoice::Disabled) => None,
+            None => rendezvous::Rendezvous::pkarr(settings.use_dht).map(Arc::new),
+        };
         let net = Net::builder(net_cfg)
             .accept(iroh_blobs::ALPN, gate)
             .accept(hello::ALPN, hello::HelloHandler {
                 provider: provider.clone(),
+                key: identity.secret_key.clone(),
             })
             .accept(room::sync::ALPN, room::sync::SyncHandler {
                 backend: sync_backend.clone(),
@@ -308,8 +351,7 @@ impl Node {
             db.clone(),
             bus.clone(),
             identity.nickname.clone(),
-            rendezvous,
-            settings.use_dht,
+            rendezvous.clone(),
         );
         let backend: Arc<dyn room::sync::SyncBackend> = rooms.shared.clone();
         let _ = sync_backend.0.set(backend);
@@ -338,6 +380,9 @@ impl Node {
             download_limit: Arc::default(),
             started_net,
             paused_all: Mutex::new(None),
+            rendezvous,
+            serve_partial,
+            free_space,
         });
         inner.apply_limits();
         let node = Node { inner };
@@ -578,6 +623,21 @@ impl Node {
                 inner.rooms.tick(n).await;
                 if n.is_multiple_of(30) {
                     inner.swarm.announce().await;
+                }
+                if n.is_multiple_of(SHARE_ANNOUNCE_EVERY) {
+                    for root in inner.provider.served_roots() {
+                        announce_share(&inner, root);
+                    }
+                }
+                if n % STOPPED_CHECK_EVERY == 10 {
+                    let node = Node { inner: inner.clone() };
+                    let cancel = inner.cancel.clone();
+                    inner.tasks.spawn(async move {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            _ = node.check_stopped_seeds() => {}
+                        }
+                    });
                 }
                 let watched = *inner.watched.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(id) = watched {

@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use qbl_core::invite::InviteV1;
 use qbl_core::{CoreEvent, Node, NodeConfig, id_to_hex};
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::broadcast::error::RecvError;
@@ -59,12 +59,37 @@ where
     })
 }
 
+/// Started in the tray by autostart and the window was not opened yet: no window is
+/// not a reason to exit even when "close to tray" is off.
+static STARTED_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Shows the main window, creating it again if it was closed to the tray (SC-006: the
+/// WebView is not kept alive in the tray, it holds most of the memory).
 pub(crate) fn show_main(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+    let window = match app.get_webview_window("main") {
+        Some(w) => w,
+        None => {
+            let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main") else {
+                return;
+            };
+            match tauri::WebviewWindowBuilder::from_config(app, cfg).and_then(|b| b.build()) {
+                Ok(w) => {
+                    if let Some(p) = profile() {
+                        let _ = w.set_title(&format!("qBitLocal [{p}]"));
+                    }
+                    w
+                }
+                Err(e) => {
+                    tracing::warn!("failed to open the window: {e}");
+                    return;
+                }
+            }
+        }
+    };
+    STARTED_HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 /// Forwards core events to the UI (contracts/ipc.md) and shows the completion notification.
@@ -269,23 +294,14 @@ fn main() {
                 let start_hidden = std::env::args().any(|a| a == "--minimized")
                     && app.state::<AppState>().node.settings().start_minimized;
                 if start_hidden {
-                    let _ = window.hide();
+                    STARTED_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = window.destroy();
                 }
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let to_tray = window
-                    .app_handle()
-                    .try_state::<AppState>()
-                    .is_some_and(|s| s.node.settings().close_to_tray);
-                if to_tray && window.label() == "main" {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            }
-        })
+        // Closing the window to the tray really closes it (the WebView is freed); the app
+        // keeps running because the exit is prevented below.
         .invoke_handler(tauri::generate_handler![
             commands::identity_get,
             commands::identity_set_nickname,
@@ -327,11 +343,22 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to build the app");
 
-    app.run(|app, event| {
-        if let RunEvent::Exit = event
-            && let Some(state) = app.try_state::<AppState>() {
+    app.run(|app, event| match event {
+        // The last window closed (no explicit exit code): stay in the tray if wanted.
+        RunEvent::ExitRequested { code: None, api, .. } => {
+            let to_tray = app
+                .try_state::<AppState>()
+                .is_some_and(|s| s.node.settings().close_to_tray);
+            if to_tray || STARTED_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
+            if let Some(state) = app.try_state::<AppState>() {
                 tauri::async_runtime::block_on(state.node.shutdown());
             }
+        }
+        _ => {}
     });
 }
 

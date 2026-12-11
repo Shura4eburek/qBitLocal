@@ -8,7 +8,6 @@
 pub mod crypto;
 pub mod event;
 pub mod id;
-pub(crate) mod rendezvous;
 pub(crate) mod sync;
 
 use std::collections::HashMap;
@@ -25,7 +24,7 @@ use tokio::task::JoinHandle;
 
 use self::event::{Body, DEFAULT_MEMBERS, RoomEvent, SignedEvent, Unsigned};
 use self::id::RoomSecret;
-use self::rendezvous::Rendezvous;
+use crate::rendezvous::Rendezvous;
 use self::sync::{PullError, SyncBackend};
 use crate::events::{CoreEvent, EventBus, OnlinePeer};
 use crate::store::{EventKey, RoomRecord, Store};
@@ -192,7 +191,7 @@ pub(crate) struct Shared {
     bus: EventBus,
     rooms: Mutex<HashMap<[u8; 16], Live>>,
     nickname: Mutex<String>,
-    rendezvous: Option<Rendezvous>,
+    rendezvous: Option<Arc<Rendezvous>>,
 }
 
 impl Shared {
@@ -320,8 +319,7 @@ impl Rooms {
         db: Arc<Store>,
         bus: EventBus,
         nickname: String,
-        rendezvous: bool,
-        use_dht: bool,
+        rendezvous: Option<Arc<Rendezvous>>,
     ) -> Self {
         let shared = Arc::new(Shared {
             me: key.public(),
@@ -332,7 +330,7 @@ impl Rooms {
             bus,
             rooms: Mutex::new(HashMap::new()),
             nickname: Mutex::new(nickname),
-            rendezvous: if rendezvous { Rendezvous::new(use_dht) } else { None },
+            rendezvous,
         });
         Self { shared }
     }
@@ -601,7 +599,7 @@ impl Rooms {
         let me = self.shared.me;
         let mut out: Vec<EndpointId> = extra.to_vec();
         if let Some(r) = &self.shared.rendezvous {
-            out.extend(r.resolve(secret).await);
+            out.extend(r.resolve(&secret.spot()).await);
         }
         for b in self.shared.db.get_room_peers(&secret.0).unwrap_or_default() {
             if let Ok(p) = EndpointId::from_bytes(&b) {
@@ -628,7 +626,7 @@ impl Rooms {
                 .map(|l| l.online())
                 .unwrap_or_default(),
         );
-        r.publish(secret, &peers).await;
+        r.publish(&secret.spot(), &peers).await;
         if let Some(l) = self.shared.lock().get_mut(&secret.0) {
             l.last_publish = Some(Instant::now());
         }

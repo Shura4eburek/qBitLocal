@@ -10,7 +10,7 @@
 //! served from there while `keep_seeding_after_complete` is on and the whole share was
 //! downloaded. The seed lives until the download is removed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -303,6 +303,15 @@ impl Meter {
     }
 }
 
+/// Free space for the files of a download (or the test override).
+async fn free_space(inner: &Inner, target: &Path) -> Result<u64> {
+    if let Some(v) = &inner.free_space {
+        return Ok(v.load(Ordering::Relaxed));
+    }
+    let target = target.to_path_buf();
+    blocking(move || fs4::available_space(existing_ancestor(&target)).map_err(CoreError::Io)).await
+}
+
 struct Ctx {
     inner: Arc<Inner>,
     id: [u8; 32],
@@ -310,7 +319,23 @@ struct Ctx {
     live: Arc<AtomicU64>,
     /// Position in a provider queue while `Queued`, 0 otherwise.
     queue_pos: Arc<AtomicU32>,
+    /// Peers from the rendezvous record of the share and when it was read.
+    found: std::sync::Mutex<(Option<Instant>, Vec<EndpointId>)>,
+    /// Swarm peers that welcomed us but gave nothing (e.g. a partial copy without the
+    /// ranges we need): not asked again until the instant.
+    cooldown: std::sync::Mutex<HashMap<EndpointId, Instant>>,
+    /// Best place in the queues of busy providers from the last pick, kept while other
+    /// peers are tried: shown as `queue_pos` again if they give nothing.
+    held_pos: AtomicU32,
 }
+
+/// How long a swarm peer that gave nothing is skipped.
+const PEER_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// How often the rendezvous record of a share is read while nobody serves it.
+const RESOLVE_EVERY: Duration = Duration::from_secs(30);
+/// How often a receiver re-announces how much it has.
+const HAVE_EVERY: Duration = Duration::from_secs(3);
 
 /// Which providers can serve us right now (asked through `qbl/hello`).
 enum Pick {
@@ -333,6 +358,9 @@ async fn run(
         cancel,
         live,
         queue_pos,
+        found: std::sync::Mutex::new((None, Vec::new())),
+        cooldown: std::sync::Mutex::new(HashMap::new()),
+        held_pos: AtomicU32::new(0),
     };
     if let Err(e) = cx.drive().await
         && !cx.cancel.is_cancelled() {
@@ -416,26 +444,42 @@ impl Ctx {
     async fn pick(&self, invite_providers: &[EndpointId]) -> Pick {
         let inner = &self.inner;
         let me = inner.endpoint.id();
+        let swarm_peers = inner.swarm.providers(&self.id);
+        let found = self.found_peers(swarm_peers.is_empty()).await;
+        // Receivers with the most data first, the original sender last: spreads the load
+        // and lets a later receiver take what an earlier one already has (FR-008).
         let mut candidates: Vec<EndpointId> = Vec::new();
-        for p in invite_providers
-            .iter()
-            .copied()
-            .chain(inner.swarm.providers(&self.id))
+        let origin = invite_providers.first().copied();
+        let cooled: Vec<EndpointId> = {
+            let mut c = self.cooldown.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            c.retain(|_, until| *until > now);
+            c.keys().copied().collect()
+        };
+        for p in swarm_peers
+            .into_iter()
+            .chain(invite_providers.iter().skip(1).copied())
+            .chain(found)
+            .chain(origin)
         {
-            if p != me && !candidates.contains(&p) {
+            if p != me && !candidates.contains(&p) && !cooled.contains(&p) {
                 candidates.push(p);
             }
         }
         let nickname = inner.nickname();
+        let have = self.live.load(Ordering::Relaxed);
         let mut asks = tokio::task::JoinSet::new();
-        for p in candidates {
+        for (i, p) in candidates.into_iter().enumerate() {
             let (endpoint, nickname, root) = (inner.endpoint.clone(), nickname.clone(), self.id);
-            asks.spawn(async move { (p, crate::hello::ask(&endpoint, p, &nickname, Some(root)).await) });
+            asks.spawn(async move {
+                (i, p, crate::hello::ask(&endpoint, p, &nickname, Some(root), have).await)
+            });
         }
-        let replies: Vec<_> = asks.join_all().await;
+        let mut replies: Vec<_> = asks.join_all().await;
+        replies.sort_by_key(|(i, _, _)| *i);
         let mut ready = Vec::new();
         let mut best_pos: Option<u32> = None;
-        for (peer, reply) in replies {
+        for (_, peer, reply) in replies {
             let Some(reply) = reply else { continue };
             inner.provider.remember_nickname(peer, reply.nickname());
             match reply {
@@ -443,9 +487,12 @@ impl Ctx {
                 crate::hello::Reply::Busy { queue_pos, .. } => {
                     best_pos = Some(best_pos.map_or(queue_pos, |b| b.min(queue_pos)));
                 }
-                crate::hello::Reply::NotServed { .. } => {}
+                crate::hello::Reply::NotServed { .. } | crate::hello::Reply::Stopped { .. } => {}
             }
         }
+        // A queue place is kept while other peers serve us: if they turn out to have
+        // nothing we need, we are still queued at the busy ones.
+        self.held_pos.store(best_pos.unwrap_or(0), Ordering::Relaxed);
         if !ready.is_empty() {
             self.queue_pos.store(0, Ordering::Relaxed);
             Pick::Ready(ready)
@@ -456,6 +503,27 @@ impl Ctx {
             self.queue_pos.store(0, Ordering::Relaxed);
             Pick::Nobody
         }
+    }
+
+    /// Peers of the rendezvous record of the share, re-read at most every
+    /// [`RESOLVE_EVERY`] and only when the swarm knows nobody (`refresh`). Lets a receiver
+    /// find seeds when the original sender is offline.
+    async fn found_peers(&self, refresh: bool) -> Vec<EndpointId> {
+        let (stale, cached) = {
+            let f = self.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (f.0.is_none_or(|t| t.elapsed() >= RESOLVE_EVERY), f.1.clone())
+        };
+        let Some(r) = self.inner.rendezvous.clone() else {
+            return cached;
+        };
+        if !(refresh && stale) {
+            return cached;
+        }
+        let peers = r.resolve(&crate::rendezvous::Spot::share(&self.id)).await;
+        self.inner.swarm.add_peers(&self.id, peers.clone()).await;
+        *self.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (Some(Instant::now()), peers.clone());
+        peers
     }
 
     /// Waits after a failed `pick`; `false` = cancelled.
@@ -494,7 +562,13 @@ impl Ctx {
         let store = FsStore::load(&dir)
             .await
             .map_err(|e| CoreError::Internal(format!("open download store: {e}")))?;
+        // While downloading, the verified part is served to the swarm from this store.
+        if self.inner.serve_partial {
+            self.inner.provider.serve_partial(&self.id, store.as_ref().clone());
+        }
+        crate::announce_share(&self.inner, self.id);
         let res = self.transfer(&rec, root, &providers, &store, &dir).await;
+        self.inner.provider.unserve_partial(&self.id);
         // Always close the store: it flushes the partial data that makes resume possible.
         let _ = store.shutdown().await;
         self.queue_pos.store(0, Ordering::Relaxed);
@@ -566,6 +640,7 @@ impl Ctx {
         // 2. Content.
         let mut meter = Meter::new(0);
         let mut last_persist = Instant::now();
+        let mut last_have: Option<Instant> = None;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Outcome::Stopped);
@@ -581,11 +656,7 @@ impl Ctx {
                 break;
             }
             let remaining = total.saturating_sub(have);
-            let target = rec.target_dir.clone();
-            let available = blocking(move || {
-                fs4::available_space(existing_ancestor(&target)).map_err(CoreError::Io)
-            })
-            .await?;
+            let available = free_space(&self.inner, &rec.target_dir).await?;
             if available < remaining {
                 self.update(move |r| r.downloaded_bytes = have).await?;
                 self.set_state(DownloadState::Paused).await?;
@@ -617,12 +688,14 @@ impl Ctx {
                 continue;
             };
             let peers = ready.len() as u32;
+            let tried = ready.clone();
             let mut failed = false;
             let mut progressed = false;
             let mut downloading = false;
+            let mut disk_full: Option<(u64, u64)> = None;
             match store
                 .downloader(endpoint)
-                .download(request.clone(), Shuffled::new(ready))
+                .download(request.clone(), ready)
                 .stream()
                 .await
             {
@@ -660,9 +733,20 @@ impl Ctx {
                             self.live.store(done, Ordering::Relaxed);
                             let rate = meter.update(done);
                             self.progress("Downloading", done, total, rate, peers);
+                            if done > 0 && last_have.is_none_or(|t| t.elapsed() >= HAVE_EVERY) {
+                                last_have = Some(Instant::now());
+                                self.inner.swarm.set_seeding(&self.id, Some(done)).await;
+                            }
                             if last_persist.elapsed() >= PERSIST_EVERY {
                                 last_persist = Instant::now();
                                 self.update(move |r| r.downloaded_bytes = done).await?;
+                                // The disk may fill up during the transfer, not only before.
+                                let available = free_space(&self.inner, &rec.target_dir).await?;
+                                let needed = total.saturating_sub(done);
+                                if available < needed {
+                                    disk_full = Some((needed, available));
+                                    break;
+                                }
                             }
                         }
                         Some(DownloadProgressItem::Error(e)) => {
@@ -685,13 +769,37 @@ impl Ctx {
             if local.is_complete() {
                 break;
             }
+            if let Some((needed, available)) = disk_full {
+                self.set_state(DownloadState::Paused).await?;
+                self.inner.bus.emit(CoreEvent::TransferState {
+                    id: id_to_hex(&self.id),
+                    state: "Paused".into(),
+                    error: Some(CoreError::DiskFull { needed, available }.to_string()),
+                });
+                return Ok(Outcome::Stopped);
+            }
             if failed || !progressed {
                 tracing::debug!("download attempt failed, retry in {backoff:?}");
             }
             if progressed {
                 backoff = Duration::from_secs(1);
+            } else {
+                // Swarm peers that welcomed us but gave nothing are skipped for a while
+                // (the invite providers are always asked again).
+                let until = Instant::now() + PEER_COOLDOWN;
+                let mut c = self.cooldown.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for p in tried.iter().filter(|p| !providers.contains(p)) {
+                    c.insert(*p, until);
+                }
             }
-            if !self.wait_for_slot(&Pick::Nobody, &mut backoff, done, total).await? {
+            let held = self.held_pos.load(Ordering::Relaxed);
+            let next = if held > 0 && !progressed {
+                self.queue_pos.store(held, Ordering::Relaxed);
+                Pick::Queued
+            } else {
+                Pick::Nobody
+            };
+            if !self.wait_for_slot(&next, &mut backoff, done, total).await? {
                 return Ok(Outcome::Stopped);
             }
         }
@@ -857,6 +965,7 @@ async fn seed(inner: Arc<Inner>, root: Hash, stamps: Vec<FileStamp>, rec: ShareR
         Ok(members) => {
             inner.provider.insert(rec, members, Vec::new(), false);
             inner.swarm.set_seeding(&id, Some(total)).await;
+            crate::announce_share(&inner, id);
         }
         Err(e) => tracing::warn!("cannot index seed: {e}"),
     }
@@ -1149,6 +1258,7 @@ impl Node {
             return;
         }
         inner.provider.remove(&id);
+        inner.provider.unserve_partial(&id);
         let _ = inner.blobs.tags().delete(seed_tag(&id)).await;
         let _ = inner
             .db(move |db| {
@@ -1161,6 +1271,42 @@ impl Node {
             .await;
         inner.swarm.leave(&id).await;
         tracing::info!("share {} was stopped by its sender", id_to_hex(&id));
+    }
+
+    /// Seeds ask the original sender whether the share still runs: a seed that was
+    /// offline when the sender stopped it learns it here (FR-010).
+    pub(crate) async fn check_stopped_seeds(&self) {
+        let inner = &self.inner;
+        let Ok(list) = self.list_downloads().await else {
+            return;
+        };
+        let me = inner.endpoint.id();
+        let nickname = inner.nickname();
+        for rec in list {
+            if rec.state != DownloadState::Completed || !inner.swarm.is_seeding(&rec.id) {
+                continue;
+            }
+            let Some(origin) = InviteV1::decode(&rec.invite)
+                .ok()
+                .and_then(|i| i.providers.first().map(|p| p.id))
+            else {
+                continue;
+            };
+            if origin == me {
+                continue;
+            }
+            let reply =
+                crate::hello::ask(&inner.endpoint, origin, &nickname, Some(rec.id), rec.total_bytes).await;
+            if let Some(crate::hello::Reply::Stopped { signature, .. }) = reply {
+                let msg = crate::swarm::Msg::Stopped {
+                    root_hash: rec.id,
+                    signature,
+                };
+                if crate::swarm::verify_stopped(&rec.id, &origin, &msg) {
+                    self.stop_seeding(rec.id).await;
+                }
+            }
+        }
     }
 
     /// Directory of the files of a download (for "open folder"): the first exported file.
@@ -1236,6 +1382,7 @@ impl Node {
             }
             inner.swarm.join(rec.id, *origin, providers.clone()).await;
             inner.swarm.set_seeding(&rec.id, Some(rec.total_bytes)).await;
+            crate::announce_share(inner, rec.id);
         }
         match load_members(inner.blobs.as_ref(), root).await {
             Ok(members) => inner.provider.insert(

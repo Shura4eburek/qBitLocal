@@ -24,6 +24,8 @@ pub(crate) struct Hello {
     pub nickname: String,
     /// The share the client wants; `None` = only exchange nicknames.
     pub root: Option<[u8; 32]>,
+    /// Bytes of the share the client already has (progress shown to the sender).
+    pub have: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,8 +33,10 @@ pub(crate) enum Reply {
     Welcome { nickname: String },
     /// All slots of the share are taken; 1-based position in the queue.
     Busy { nickname: String, queue_pos: u32 },
-    /// Not served here (unknown, paused, stopped or broken share).
+    /// Not served here (unknown, paused or broken share).
     NotServed { nickname: String },
+    /// The original sender stopped the share: its signature of the `Stopped` payload.
+    Stopped { nickname: String, signature: Vec<u8> },
 }
 
 impl Reply {
@@ -40,7 +44,8 @@ impl Reply {
         match self {
             Reply::Welcome { nickname }
             | Reply::Busy { nickname, .. }
-            | Reply::NotServed { nickname } => nickname,
+            | Reply::NotServed { nickname }
+            | Reply::Stopped { nickname, .. } => nickname,
         }
     }
 }
@@ -49,6 +54,8 @@ impl Reply {
 #[derive(Clone)]
 pub(crate) struct HelloHandler {
     pub provider: Arc<Provider>,
+    /// Signs the proof that a share was stopped by us.
+    pub key: iroh::SecretKey,
 }
 
 impl std::fmt::Debug for HelloHandler {
@@ -64,7 +71,15 @@ impl ProtocolHandler for HelloHandler {
             let (mut send, mut recv) = conn.accept_bi().await.map_err(AcceptError::from_err)?;
             let bytes = recv.read_to_end(MAX_MSG).await.map_err(AcceptError::from_err)?;
             let hello: Hello = postcard::from_bytes(&bytes).map_err(AcceptError::from_err)?;
-            let reply = self.provider.on_hello(peer, &hello);
+            let mut reply = self.provider.on_hello(peer, &hello);
+            if let (Reply::NotServed { nickname }, Some(root)) = (&reply, hello.root)
+                && self.provider.is_stopped(&root)
+            {
+                reply = Reply::Stopped {
+                    nickname: nickname.clone(),
+                    signature: crate::swarm::stopped_signature(&root, &self.key),
+                };
+            }
             let out = postcard::to_stdvec(&reply).map_err(AcceptError::from_err)?;
             send.write_all(&out).await.map_err(AcceptError::from_err)?;
             send.finish()?;
@@ -88,6 +103,7 @@ pub(crate) async fn ask(
     peer: EndpointId,
     nickname: &str,
     root: Option<[u8; 32]>,
+    have: u64,
 ) -> Option<Reply> {
     let exchange = async {
         let conn = endpoint.connect(peer, ALPN).await.ok()?;
@@ -96,6 +112,7 @@ pub(crate) async fn ask(
             version: VERSION,
             nickname: nickname.to_owned(),
             root,
+            have,
         };
         send.write_all(&postcard::to_stdvec(&hello).ok()?).await.ok()?;
         send.finish().ok()?;

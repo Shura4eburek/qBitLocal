@@ -85,6 +85,15 @@ impl RoomSecret {
     pub fn rendezvous_seed(&self) -> [u8; 32] {
         blake3::derive_key(CTX_RENDEZVOUS, &self.0)
     }
+
+    /// Rendezvous record of the room: signed with [`Self::rendezvous_seed`], sealed with
+    /// [`Self::room_key`].
+    pub(crate) fn spot(&self) -> crate::rendezvous::Spot {
+        crate::rendezvous::Spot {
+            seed: self.rendezvous_seed(),
+            key: self.room_key(),
+        }
+    }
 }
 
 #[cfg(test)]

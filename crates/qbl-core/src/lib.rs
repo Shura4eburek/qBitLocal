@@ -117,6 +117,13 @@ pub(crate) struct Inner {
     pub watched: Mutex<Option<[u8; 32]>>,
     pub idle_override: Option<Duration>,
     pub rooms: room::Rooms,
+    /// Global download limit.
+    pub download_limit: Arc<limits::RateLimiter>,
+    /// `relay_url` and `use_dht` the network was started with.
+    pub started_net: (Option<String>, bool),
+    /// Transfers paused by [`Node::pause_all`], resumed by [`Node::resume_all`]:
+    /// (is_share, id).
+    pub paused_all: Mutex<Option<Vec<(bool, [u8; 32])>>>,
 }
 
 impl Inner {
@@ -139,6 +146,8 @@ impl Inner {
     /// Applies the connection limits of the current settings to the provider.
     pub(crate) fn apply_limits(&self) {
         let s = self.settings();
+        self.provider.upload.set_rate(s.upload_limit_kbps.saturating_mul(1024));
+        self.download_limit.set_rate(s.download_limit_kbps.saturating_mul(1024));
         self.provider.set_limits(share::ConnLimits {
             max_connections_total: s.max_connections_total,
             max_peers_per_share: s.max_peers_per_share,
@@ -285,6 +294,7 @@ impl Node {
         let (swarm, swarm_events) =
             swarm::Swarm::new(net.gossip().clone(), identity.secret_key.clone());
 
+        let started_net = (settings.relay_url.clone(), settings.use_dht);
         let rooms = room::Rooms::new(
             identity.secret_key.clone(),
             net.gossip().clone(),
@@ -319,6 +329,9 @@ impl Node {
             watched: Mutex::new(None),
             idle_override: idle_disconnect,
             rooms,
+            download_limit: Arc::default(),
+            started_net,
+            paused_all: Mutex::new(None),
         });
         inner.apply_limits();
         let node = Node { inner };
@@ -413,6 +426,72 @@ impl Node {
             .unwrap_or_else(PoisonError::into_inner) = settings.clone();
         self.inner.apply_limits();
         Ok(settings)
+    }
+
+    /// `relay_url`/`use_dht` changed since start: they apply after a restart.
+    pub fn restart_required(&self) -> bool {
+        let s = self.inner.settings();
+        (s.relay_url, s.use_dht) != self.inner.started_net
+    }
+
+    /// Whether [`Node::pause_all`] is in effect.
+    pub fn is_paused_all(&self) -> bool {
+        self.inner
+            .paused_all
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Pauses every active share and running download (tray "Pause all").
+    pub async fn pause_all(&self) -> Result<()> {
+        use store::{DownloadState, ShareState};
+        let mut paused = Vec::new();
+        for share in self.list_shares().await? {
+            if share.state == ShareState::Active {
+                self.pause_share(&id_to_hex(&share.id)).await?;
+                paused.push((true, share.id));
+            }
+        }
+        for dl in self.list_downloads().await? {
+            let running = matches!(
+                dl.state,
+                DownloadState::Queued
+                    | DownloadState::Connecting
+                    | DownloadState::Downloading
+                    | DownloadState::WaitingForPeers
+            );
+            if running {
+                self.pause_download(&id_to_hex(&dl.id)).await?;
+                paused.push((false, dl.id));
+            }
+        }
+        let mut slot = self.inner.paused_all.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.get_or_insert_with(Vec::new).extend(paused);
+        Ok(())
+    }
+
+    /// Resumes what [`Node::pause_all`] paused.
+    pub async fn resume_all(&self) -> Result<()> {
+        let paused = self
+            .inner
+            .paused_all
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
+        for (is_share, id) in paused {
+            let hex = id_to_hex(&id);
+            let res = if is_share {
+                self.resume_share(&hex).await
+            } else {
+                self.resume_download(&hex).await
+            };
+            if let Err(e) = res {
+                tracing::debug!("resume_all {hex}: {e}");
+            }
+        }
+        Ok(())
     }
 
     pub fn net_status(&self) -> NetStatus {

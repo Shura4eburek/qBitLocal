@@ -1,4 +1,5 @@
-//! Connection limits of the provider side (FR-012): slots per share with a FIFO queue.
+//! Connection limits of the provider side (FR-012): slots per share with a FIFO queue;
+//! global speed limits (FR-011): [`RateLimiter`].
 //!
 //! A peer is *active* for a share while it has an open connection with a request for it.
 //! A `qbl/hello` that gets `Welcome` reserves a slot for [`RESERVE_TTL`], so the peer does
@@ -6,6 +7,8 @@
 //! in a queue; an entry expires when the peer stops asking ([`QUEUE_TTL`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
@@ -13,6 +16,73 @@ use iroh_blobs::Hash;
 
 pub(crate) const RESERVE_TTL: Duration = Duration::from_secs(15);
 pub(crate) const QUEUE_TTL: Duration = Duration::from_secs(20);
+
+/// Global token bucket in bytes per second; 0 = unlimited. The rate can change at any
+/// time. A request bigger than the bucket is let through and paid back later ("debt"),
+/// so chunk sizes do not matter, only the average rate.
+#[derive(Debug)]
+pub(crate) struct RateLimiter {
+    rate: AtomicU64,
+    /// (tokens, last refill); tokens may be negative (debt).
+    bucket: Mutex<(f64, Instant)>,
+}
+
+/// Burst allowance: a quarter of a second of traffic.
+const BURST_SECS: f64 = 0.25;
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl RateLimiter {
+    pub(crate) fn new(bytes_per_sec: u64) -> Self {
+        Self {
+            rate: AtomicU64::new(bytes_per_sec),
+            bucket: Mutex::new((0.0, Instant::now())),
+        }
+    }
+
+    pub(crate) fn set_rate(&self, bytes_per_sec: u64) {
+        if self.rate.swap(bytes_per_sec, Ordering::Relaxed) != bytes_per_sec {
+            // Forget the debt of the old rate.
+            *self.bucket.lock().unwrap_or_else(PoisonError::into_inner) = (0.0, Instant::now());
+        }
+    }
+
+    pub(crate) fn rate(&self) -> u64 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
+    /// How long to wait before `n` bytes may go; takes them from the bucket.
+    fn reserve(&self, n: u64) -> Duration {
+        let rate = self.rate();
+        if rate == 0 {
+            return Duration::ZERO;
+        }
+        let rate = rate as f64;
+        let mut b = self.bucket.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let refill = now.duration_since(b.1).as_secs_f64() * rate;
+        b.0 = (b.0 + refill).min(rate * BURST_SECS);
+        b.1 = now;
+        b.0 -= n as f64;
+        if b.0 >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(-b.0 / rate)
+        }
+    }
+
+    /// Waits until `n` bytes fit into the limit.
+    pub(crate) async fn acquire(&self, n: u64) {
+        let wait = self.reserve(n);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Admit {
@@ -186,5 +256,17 @@ mod tests {
         assert_eq!(g.admit(root, peer(2), &active, 1, t0), Admit::Busy(1));
         assert_eq!(g.queued(root, t0), vec![peer(2)]);
         assert!(g.queued(root, t0 + QUEUE_TTL).is_empty());
+    }
+
+    #[test]
+    fn rate_limiter_pays_back_debt() {
+        let lim = RateLimiter::new(1000);
+        // Burst = 250 bytes; 1250 bytes → 1 s of debt.
+        let first = lim.reserve(250);
+        assert!(first.is_zero() || first < Duration::from_millis(260));
+        let wait = lim.reserve(1000);
+        assert!(wait >= Duration::from_millis(900), "{wait:?}");
+        lim.set_rate(0);
+        assert!(lim.reserve(1 << 30).is_zero());
     }
 }

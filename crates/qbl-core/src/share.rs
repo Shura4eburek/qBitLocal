@@ -340,6 +340,8 @@ pub(crate) struct Provider {
     db: Arc<Store>,
     bus: EventBus,
     progress: ProgressBatcher,
+    /// Global upload limit, applied on every chunk the provider sends.
+    pub(crate) upload: Arc<crate::limits::RateLimiter>,
 }
 
 impl Provider {
@@ -350,6 +352,7 @@ impl Provider {
             db,
             bus,
             progress,
+            upload: Arc::default(),
         }
     }
 
@@ -399,7 +402,15 @@ impl Provider {
                     }
                     ProviderMessage::Throttle(m) => {
                         this.on_sent(m.connection_id, m.request_id, m.size);
-                        m.tx.send(Ok(())).await.ok();
+                        if this.upload.rate() == 0 {
+                            m.tx.send(Ok(())).await.ok();
+                        } else {
+                            let limiter = this.upload.clone();
+                            tokio::spawn(async move {
+                                limiter.acquire(m.size).await;
+                                m.tx.send(Ok(())).await.ok();
+                            });
+                        }
                     }
                     _ => {}
                 }

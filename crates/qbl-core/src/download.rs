@@ -648,6 +648,15 @@ impl Ctx {
                                 self.set_state(DownloadState::Downloading).await?;
                             }
                             let done = n.min(total);
+                            // Download limit: not reading the progress stream holds the
+                            // downloader back (bounded channel → QUIC flow control).
+                            let prev = self.live.load(Ordering::Relaxed);
+                            if done > prev {
+                                tokio::select! {
+                                    _ = self.cancel.cancelled() => {}
+                                    _ = self.inner.download_limit.acquire(done - prev) => {}
+                                }
+                            }
                             progressed |= done > have;
                             self.live.store(done, Ordering::Relaxed);
                             let rate = meter.update(done);

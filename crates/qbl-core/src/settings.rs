@@ -50,6 +50,8 @@ pub struct Settings {
     pub language: Language,
     pub notifications: bool,
     pub keep_seeding_after_complete: bool,
+    /// First-run onboarding finished.
+    pub onboarded: bool,
 }
 
 impl Default for Settings {
@@ -70,6 +72,7 @@ impl Default for Settings {
             language: Language::Ru,
             notifications: true,
             keep_seeding_after_complete: true,
+            onboarded: false,
         }
     }
 }

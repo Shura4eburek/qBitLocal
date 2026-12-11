@@ -1,0 +1,23 @@
+[package]
+name = "qbitlocal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qbl-core = { workspace = true }
+tauri = { version = "2" }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tauri-plugin-deep-link = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = "0.3"
+
+[build-dependencies]
+tauri-build = { version = "2" }

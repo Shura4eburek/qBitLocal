@@ -23,7 +23,8 @@
   "nav": {
     "transfers": "Передачи",
     "rooms": "Комнаты",
-    "settings": "Настройки"
+    "settings": "Настройки",
+    "showcase": "UI Kit"
   },
   "theme": {
     "label": "Тема",
@@ -42,7 +43,11 @@
     "direct": "Напрямую",
     "relay": "Relay",
     "mixed": "Смешанное",
-    "queued": "В очереди"
+    "queued": "В очереди",
+    "relayCustom": "Свой relay",
+    "relayPublic": "Публичный relay",
+    "directAddrs": "{count} прям. адр.",
+    "connecting": "Подключение..."
   },
   "transfers": {
     "title": "Передачи",
@@ -50,14 +55,96 @@
     "openInvite": "Открыть приглашение",
     "emptyTitle": "Передач пока нет",
     "emptyDescription": "Перетащите файл или приглашение .qbl в окно, чтобы начать обмен.",
+    "filteredEmptyTitle": "В этой категории пусто",
+    "filteredEmptyDescription": "Передач, соответствующих выбранному фильтру, пока нет.",
     "peersCount": "{count} участн.",
-    "eta": "Осталось {eta}"
+    "filesCount": "{count} файл.",
+    "eta": "Осталось {eta}",
+    "uploaded": "Отдано {size}",
+    "filterAll": "Все",
+    "filterShares": "Раздачи",
+    "filterDownloads": "Загрузки",
+    "kindShare": "Раздача",
+    "kindDownload": "Загрузка",
+    "copyInvite": "Скопировать приглашение",
+    "inviteCopied": "Ссылка-приглашение скопирована",
+    "folderOpened": "Папка открыта",
+    "dropTitle": "Отпустите, чтобы начать",
+    "dropHint": "Файл или папка — создать раздачу · файл .qbl — открыть приглашение",
+    "states": {
+      "Preparing": "Подготовка...",
+      "Active": "Раздаётся",
+      "Paused": "На паузе",
+      "Stopped": "Остановлена",
+      "Queued": "В очереди",
+      "Connecting": "Подключение...",
+      "Downloading": "Скачивается",
+      "WaitingForPeers": "Отправитель не в сети, ожидание",
+      "Verifying": "Проверка целостности...",
+      "Exporting": "Сохранение файлов...",
+      "Completed": "Готово",
+      "Error": "Ошибка"
+    },
+    "confirmStop": {
+      "title": "Остановить раздачу?",
+      "description": "Раздача «{name}» будет остановлена навсегда. Новые участники не смогут подключиться, а исходные файлы на диске останутся нетронутыми.",
+      "confirm": "Остановить раздачу"
+    },
+    "confirmRemove": {
+      "title": "Удалить загрузку?",
+      "description": "Загрузка «{name}» будет удалена из списка передач.",
+      "deleteFiles": "Также удалить скачанные файлы с диска",
+      "confirm": "Удалить"
+    }
+  },
+  "shareDialog": {
+    "title": "Поделиться файлами",
+    "description": "Выберите файл или папку для прямой P2P-раздачи.",
+    "pickFile": "Выбрать файл",
+    "pickFileHint": "Один файл любого размера",
+    "pickFolder": "Выбрать папку",
+    "pickFolderHint": "Папка со всеми вложенными файлами",
+    "preparingTitle": "Подготовка раздачи",
+    "preparingHint": "Индексируем файлы и вычисляем контрольные суммы BLAKE3...",
+    "readyTitle": "Приглашение готово",
+    "readyDescription": "Отправьте файл .qbl или текстовую ссылку другу любым мессенджером.",
+    "inviteLinkLabel": "Ссылка-приглашение",
+    "saveInvite": "Сохранить приглашение",
+    "copyLink": "Скопировать ссылку",
+    "savedToast": "Файл приглашения сохранён",
+    "copiedToast": "Ссылка-приглашение скопирована",
+    "done": "Готово"
+  },
+  "openInviteDialog": {
+    "title": "Открыть приглашение",
+    "description": "Вставьте текстовую ссылку или выберите файл .qbl.",
+    "inputLabel": "Код приглашения или ссылка",
+    "inputPlaceholder": "qbl1... или qbl://invite/...",
+    "chooseFile": "Выбрать .qbl",
+    "inspect": "Проверить",
+    "inspecting": "Проверка приглашения...",
+    "selectAll": "Выбрать все",
+    "selectedSummary": "Выбрано {selected} из {total} · {size}",
+    "targetDirLabel": "Папка назначения",
+    "targetDirPlaceholder": "Выберите папку для сохранения",
+    "browse": "Обзор...",
+    "download": "Скачать",
+    "startedToast": "Загрузка «{name}» начата",
+    "noFilesSelected": "Выберите хотя бы один файл",
+    "dropQblHint": "Не удалось прочитать файл .qbl напрямую — выберите его кнопкой «Выбрать .qbl» или вставьте текст ссылки."
   },
   "rooms": {
     "title": "Комнаты",
     "create": "Создать комнату",
     "join": "Присоединиться",
-    "onlineCount": "{count} онлайн"
+    "onlineCount": "{count} онлайн",
+    "emptyTitle": "Постоянные комнаты скоро появятся",
+    "emptyDescription": "Здесь можно будет создавать постоянные комнаты по ID с чатом и общим списком файлов."
+  },
+  "settings": {
+    "title": "Настройки",
+    "emptyTitle": "Экран настроек в разработке",
+    "emptyDescription": "Лимиты скорости, папка загрузок, свой relay-сервер и параметры трея появятся в следующей волне."
   },
   "errors": {
     "InvalidInvite": "Некорректное приглашение",

@@ -23,7 +23,8 @@
   "nav": {
     "transfers": "Transfers",
     "rooms": "Rooms",
-    "settings": "Settings"
+    "settings": "Settings",
+    "showcase": "UI Kit"
   },
   "theme": {
     "label": "Theme",
@@ -42,7 +43,11 @@
     "direct": "Direct",
     "relay": "Relay",
     "mixed": "Mixed",
-    "queued": "Queued"
+    "queued": "Queued",
+    "relayCustom": "Custom relay",
+    "relayPublic": "Public relay",
+    "directAddrs": "{count} direct addrs",
+    "connecting": "Connecting..."
   },
   "transfers": {
     "title": "Transfers",
@@ -50,14 +55,96 @@
     "openInvite": "Open invite",
     "emptyTitle": "No transfers yet",
     "emptyDescription": "Drop a file or a .qbl invite into the window to start sharing.",
+    "filteredEmptyTitle": "Nothing here",
+    "filteredEmptyDescription": "No transfers match the selected filter yet.",
     "peersCount": "{count} peers",
-    "eta": "{eta} left"
+    "filesCount": "{count} files",
+    "eta": "{eta} left",
+    "uploaded": "Uploaded {size}",
+    "filterAll": "All",
+    "filterShares": "Shares",
+    "filterDownloads": "Downloads",
+    "kindShare": "Share",
+    "kindDownload": "Download",
+    "copyInvite": "Copy invite",
+    "inviteCopied": "Invite link copied",
+    "folderOpened": "Folder opened",
+    "dropTitle": "Drop to start",
+    "dropHint": "File or folder — start sharing · .qbl file — open invite",
+    "states": {
+      "Preparing": "Preparing...",
+      "Active": "Seeding",
+      "Paused": "Paused",
+      "Stopped": "Stopped",
+      "Queued": "Queued",
+      "Connecting": "Connecting...",
+      "Downloading": "Downloading",
+      "WaitingForPeers": "Sender offline, waiting",
+      "Verifying": "Verifying...",
+      "Exporting": "Exporting files...",
+      "Completed": "Completed",
+      "Error": "Error"
+    },
+    "confirmStop": {
+      "title": "Stop sharing?",
+      "description": "Sharing “{name}” will be permanently stopped. New peers will not be able to connect, while original files on disk remain untouched.",
+      "confirm": "Stop sharing"
+    },
+    "confirmRemove": {
+      "title": "Remove download?",
+      "description": "Download “{name}” will be removed from the transfer list.",
+      "deleteFiles": "Also delete downloaded files from disk",
+      "confirm": "Remove"
+    }
+  },
+  "shareDialog": {
+    "title": "Share files",
+    "description": "Choose a file or folder to share directly via P2P.",
+    "pickFile": "Choose file",
+    "pickFileHint": "Single file of any size",
+    "pickFolder": "Choose folder",
+    "pickFolderHint": "Folder with all nested files",
+    "preparingTitle": "Preparing share",
+    "preparingHint": "Indexing files and computing BLAKE3 checksums...",
+    "readyTitle": "Invite is ready",
+    "readyDescription": "Send the .qbl file or text link to a friend via any messenger.",
+    "inviteLinkLabel": "Invite link",
+    "saveInvite": "Save invite",
+    "copyLink": "Copy link",
+    "savedToast": "Invite file saved",
+    "copiedToast": "Invite link copied",
+    "done": "Done"
+  },
+  "openInviteDialog": {
+    "title": "Open invite",
+    "description": "Paste an invite link or choose a .qbl file.",
+    "inputLabel": "Invite code or link",
+    "inputPlaceholder": "qbl1... or qbl://invite/...",
+    "chooseFile": "Choose .qbl",
+    "inspect": "Inspect",
+    "inspecting": "Inspecting invite...",
+    "selectAll": "Select all",
+    "selectedSummary": "Selected {selected} of {total} · {size}",
+    "targetDirLabel": "Destination folder",
+    "targetDirPlaceholder": "Choose destination folder",
+    "browse": "Browse...",
+    "download": "Download",
+    "startedToast": "Download “{name}” started",
+    "noFilesSelected": "Select at least one file",
+    "dropQblHint": "Could not read the .qbl file directly — choose it with “Choose .qbl” or paste the invite link."
   },
   "rooms": {
     "title": "Rooms",
     "create": "Create room",
     "join": "Join room",
-    "onlineCount": "{count} online"
+    "onlineCount": "{count} online",
+    "emptyTitle": "Persistent rooms coming soon",
+    "emptyDescription": "Create persistent rooms by ID with group chat and shared file lists."
+  },
+  "settings": {
+    "title": "Settings",
+    "emptyTitle": "Settings screen coming soon",
+    "emptyDescription": "Speed limits, download folder, custom relay server, and tray options will arrive in the next wave."
   },
   "errors": {
     "InvalidInvite": "Invalid invite code or file",

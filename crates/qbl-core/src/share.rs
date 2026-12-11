@@ -992,16 +992,38 @@ impl Node {
         };
         report(0);
         inner.bus.emit(CoreEvent::TransferState {
-            id: pending,
+            id: pending.clone(),
             state: "Preparing".into(),
             error: None,
         });
-        let tt = tokio::select! {
-            _ = inner.cancel.cancelled() => {
+        let token = inner.cancel.child_token();
+        inner
+            .preparing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.clone(), token.clone());
+        let imported = tokio::select! {
+            _ = token.cancelled() => None,
+            tt = import_collection(inner.blobs.as_ref(), &scan.files, report) => Some(tt),
+        };
+        inner
+            .preparing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&path);
+        let Some(tt) = imported else {
+            if inner.cancel.is_cancelled() {
                 return Err(CoreError::Internal("node is shutting down".into()));
             }
-            tt = import_collection(inner.blobs.as_ref(), &scan.files, report) => tt?,
+            // The imported blobs have no tag: the store drops them.
+            inner.bus.emit(CoreEvent::TransferState {
+                id: pending,
+                state: "Cancelled".into(),
+                error: None,
+            });
+            return Err(CoreError::Cancelled);
         };
+        let tt = tt?;
         let root = tt.hash();
         let id = *root.as_bytes();
         inner
@@ -1039,6 +1061,22 @@ impl Node {
         inner.swarm.join(id, self.endpoint_id(), Vec::new()).await;
         crate::announce_share(inner, id);
         Ok(rec)
+    }
+
+    /// Cancels the preparation of a share from `path` (hashing in `create_share`);
+    /// `false` = nothing is being prepared from it.
+    pub fn cancel_share_create(&self, path: impl AsRef<Path>) -> bool {
+        let Ok(path) = std::path::absolute(path.as_ref()) else {
+            return false;
+        };
+        let token = self
+            .inner
+            .preparing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&path)
+            .cloned();
+        token.map(|t| t.cancel()).is_some()
     }
 
     /// Shares, newest first; `uploaded_bytes` is the live counter.

@@ -7,6 +7,7 @@ const KNOWN_CODES: ReadonlySet<string> = new Set<AppErrorCode>([
   'NotFound',
   'DiskFull',
   'RoomFull',
+  'Cancelled',
   'RoomNotFound',
   'Io',
   'Network',

@@ -11,6 +11,7 @@ export type AppErrorCode =
   | 'NotFound'
   | 'DiskFull'
   | 'RoomFull'
+  | 'Cancelled'
   | 'RoomNotFound'
   | 'Io'
   | 'Network'
@@ -247,6 +248,11 @@ export const api = {
   // Shares
   shareCreate(args: { path: string }): Promise<ShareDto> {
     return callCommand<ShareDto>('share_create', args);
+  },
+
+  /** Cancels hashing of a share being created from `path`; `false` = nothing to cancel. */
+  shareCancelCreate(args: { path: string }): Promise<boolean> {
+    return callCommand<boolean>('share_cancel_create', args);
   },
 
   shareList(): Promise<ShareDto[]> {

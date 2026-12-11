@@ -102,6 +102,11 @@ pub async fn share_create(state: State<'_, AppState>, path: PathBuf) -> CmdResul
 }
 
 #[tauri::command]
+pub fn share_cancel_create(state: State<'_, AppState>, path: PathBuf) -> bool {
+    state.node.cancel_share_create(path)
+}
+
+#[tauri::command]
 pub async fn share_list(state: State<'_, AppState>) -> CmdResult<Vec<ShareDto>> {
     Ok(state.node.list_shares().await?.into_iter().map(Into::into).collect())
 }

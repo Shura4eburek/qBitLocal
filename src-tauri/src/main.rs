@@ -364,6 +364,7 @@ fn main() {
             commands::app_restart_required,
             commands::app_restart,
             commands::share_create,
+            commands::share_cancel_create,
             commands::share_list,
             commands::share_pause,
             commands::share_resume,

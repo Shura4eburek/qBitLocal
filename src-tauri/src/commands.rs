@@ -49,8 +49,38 @@ pub fn settings_get(state: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
-pub async fn settings_set(state: State<'_, AppState>, settings: Settings) -> CmdResult<Settings> {
-    Ok(state.node.set_settings(settings).await?)
+pub async fn settings_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> CmdResult<Settings> {
+    let saved = state.node.set_settings(settings).await?;
+    apply_autostart(&app, saved.autostart);
+    crate::tray::refresh(&app);
+    Ok(saved)
+}
+
+/// Registers/unregisters the start at login (with `--minimized`).
+fn apply_autostart(app: &AppHandle, enabled: bool) {
+    use tauri_plugin_autostart::ManagerExt;
+    let launcher = app.autolaunch();
+    if launcher.is_enabled().unwrap_or(false) == enabled {
+        return;
+    }
+    let res = if enabled { launcher.enable() } else { launcher.disable() };
+    if let Err(e) = res {
+        tracing::warn!("autostart: {e}");
+    }
+}
+
+#[tauri::command]
+pub fn app_restart_required(state: State<'_, AppState>) -> bool {
+    state.node.restart_required()
+}
+
+#[tauri::command]
+pub fn app_restart(app: AppHandle) {
+    app.restart();
 }
 
 #[tauri::command]

@@ -2,6 +2,7 @@
 
 mod commands;
 mod dto;
+mod tray;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -9,7 +10,7 @@ use std::sync::Mutex;
 use qbl_core::invite::InviteV1;
 use qbl_core::{CoreEvent, Node, NodeConfig, id_to_hex};
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, RunEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::broadcast::error::RecvError;
@@ -58,7 +59,7 @@ where
     })
 }
 
-fn show_main(app: &AppHandle) {
+pub(crate) fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -223,15 +224,31 @@ fn main() {
                 pending_invite: Mutex::new(invite_from_args(std::env::args())),
             });
 
+            tray::setup(app.handle());
             if let Some(window) = app.get_webview_window("main") {
                 if let Some(p) = &profile {
                     let _ = window.set_title(&format!("qBitLocal [{p}]"));
                 }
-                if std::env::args().any(|a| a == "--minimized") {
-                    let _ = window.minimize();
+                // Autostart passes `--minimized`: start in the tray if the user wants it.
+                let start_hidden = std::env::args().any(|a| a == "--minimized")
+                    && app.state::<AppState>().node.settings().start_minimized;
+                if start_hidden {
+                    let _ = window.hide();
                 }
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let to_tray = window
+                    .app_handle()
+                    .try_state::<AppState>()
+                    .is_some_and(|s| s.node.settings().close_to_tray);
+                if to_tray && window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::identity_get,
@@ -240,6 +257,8 @@ fn main() {
             commands::settings_set,
             commands::net_status,
             commands::app_pending_invite,
+            commands::app_restart_required,
+            commands::app_restart,
             commands::share_create,
             commands::share_list,
             commands::share_pause,

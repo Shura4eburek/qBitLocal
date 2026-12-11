@@ -22,7 +22,8 @@ async fn download_dto(node: &Node, rec: DownloadRecord) -> DownloadDto {
     } else {
         ConnType::None
     };
-    DownloadDto::new(rec, conn)
+    let queue_pos = node.download_queue_pos(&rec.id);
+    DownloadDto::new(rec, conn, queue_pos)
 }
 
 // --- Identity, settings, network -----------------------------------------------------
@@ -177,4 +178,9 @@ pub async fn download_open_folder(
 #[tauri::command]
 pub async fn peers_of(state: State<'_, AppState>, id: String) -> CmdResult<Vec<PeerInfo>> {
     Ok(state.node.peers_of(&id).await?)
+}
+
+#[tauri::command]
+pub fn peers_watch(state: State<'_, AppState>, id: Option<String>) -> CmdResult<()> {
+    Ok(state.node.watch_peers(id.as_deref())?)
 }

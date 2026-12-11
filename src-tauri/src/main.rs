@@ -209,6 +209,7 @@ fn main() {
             commands::download_remove,
             commands::download_open_folder,
             commands::peers_of,
+            commands::peers_watch,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the app");

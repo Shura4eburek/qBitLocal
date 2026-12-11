@@ -95,10 +95,11 @@ pub struct DownloadDto {
     pub error: Option<String>,
     pub conn_type: ConnType,
     pub created_at: Option<u64>,
+    pub queue_pos: Option<u32>,
 }
 
 impl DownloadDto {
-    pub fn new(r: DownloadRecord, conn_type: ConnType) -> Self {
+    pub fn new(r: DownloadRecord, conn_type: ConnType, queue_pos: Option<u32>) -> Self {
         let invite = InviteV1::decode(&r.invite).ok();
         let (state, error) = download_state(&r.state);
         Self {
@@ -113,6 +114,7 @@ impl DownloadDto {
             error,
             conn_type,
             created_at: invite.map(|i| i.created_at),
+            queue_pos,
         }
     }
 }

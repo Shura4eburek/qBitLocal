@@ -52,7 +52,9 @@ pub fn setup(app: &AppHandle) {
     let _ = tray.set_show_menu_on_left_click(false);
     refresh(app);
     tray.on_menu_event(|app, event| match event.id().as_ref() {
-        OPEN => show_main(app),
+        OPEN => {
+            show_main(app);
+        }
         PAUSE => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {

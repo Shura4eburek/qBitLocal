@@ -212,6 +212,11 @@ impl Swarm {
         list.into_iter().map(|(id, _)| id).collect()
     }
 
+    /// Bytes `peer` announced for `root` (`None` = it announced nothing).
+    pub(crate) fn have_of(&self, root: &[u8; 32], peer: &EndpointId) -> Option<u64> {
+        self.shared.lock().get(root).and_then(|t| t.providers.get(peer).copied())
+    }
+
     /// Adds peers found elsewhere (rendezvous) to the topic of `root`.
     pub(crate) async fn add_peers(&self, root: &[u8; 32], peers: Vec<EndpointId>) {
         let me = self.shared.me;

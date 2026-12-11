@@ -320,7 +320,7 @@ struct Ctx {
     /// Position in a provider queue while `Queued`, 0 otherwise.
     queue_pos: Arc<AtomicU32>,
     /// Peers from the rendezvous record of the share and when it was read.
-    found: std::sync::Mutex<(Option<Instant>, Vec<EndpointId>)>,
+    found: Arc<std::sync::Mutex<(Option<Instant>, Vec<EndpointId>)>>,
     /// Swarm peers that welcomed us but gave nothing (e.g. a partial copy without the
     /// ranges we need): not asked again until the instant.
     cooldown: std::sync::Mutex<HashMap<EndpointId, Instant>>,
@@ -358,7 +358,7 @@ async fn run(
         cancel,
         live,
         queue_pos,
-        found: std::sync::Mutex::new((None, Vec::new())),
+        found: Arc::new(std::sync::Mutex::new((None, Vec::new()))),
         cooldown: std::sync::Mutex::new(HashMap::new()),
         held_pos: AtomicU32::new(0),
     };
@@ -445,7 +445,7 @@ impl Ctx {
         let inner = &self.inner;
         let me = inner.endpoint.id();
         let swarm_peers = inner.swarm.providers(&self.id);
-        let found = self.found_peers(swarm_peers.is_empty()).await;
+        let found = self.found_peers(swarm_peers.is_empty());
         // Receivers with the most data first, the original sender last: spreads the load
         // and lets a later receiver take what an earlier one already has (FR-008).
         let mut candidates: Vec<EndpointId> = Vec::new();
@@ -472,7 +472,7 @@ impl Ctx {
         for (i, p) in candidates.into_iter().enumerate() {
             let (endpoint, nickname, root) = (inner.endpoint.clone(), nickname.clone(), self.id);
             asks.spawn(async move {
-                (i, p, crate::hello::ask(&endpoint, p, &nickname, Some(root), have).await)
+                (i, p, crate::hello::ask(&endpoint, p, &nickname, Some(root), have, false).await)
             });
         }
         let mut replies: Vec<_> = asks.join_all().await;
@@ -508,22 +508,32 @@ impl Ctx {
     /// Peers of the rendezvous record of the share, re-read at most every
     /// [`RESOLVE_EVERY`] and only when the swarm knows nobody (`refresh`). Lets a receiver
     /// find seeds when the original sender is offline.
-    async fn found_peers(&self, refresh: bool) -> Vec<EndpointId> {
-        let (stale, cached) = {
-            let f = self.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (f.0.is_none_or(|t| t.elapsed() >= RESOLVE_EVERY), f.1.clone())
+    /// The cached peers; a stale cache is refreshed in background (a pkarr lookup can
+    /// take seconds and must not delay asking the known providers).
+    fn found_peers(&self, refresh: bool) -> Vec<EndpointId> {
+        let cached = {
+            let mut f = self.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let stale = f.0.is_none_or(|t| t.elapsed() >= RESOLVE_EVERY);
+            if !(refresh && stale) {
+                return f.1.clone();
+            }
+            f.0 = Some(Instant::now());
+            f.1.clone()
         };
         let Some(r) = self.inner.rendezvous.clone() else {
             return cached;
         };
-        if !(refresh && stale) {
-            return cached;
-        }
-        let peers = r.resolve(&crate::rendezvous::Spot::share(&self.id)).await;
-        self.inner.swarm.add_peers(&self.id, peers.clone()).await;
-        *self.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            (Some(Instant::now()), peers.clone());
-        peers
+        let (inner, id, found, cancel) = (self.inner.clone(), self.id, self.found.clone(), self.cancel.clone());
+        self.inner.tasks.spawn(async move {
+            let spot = crate::rendezvous::Spot::share(&id);
+            let peers = tokio::select! {
+                _ = cancel.cancelled() => return,
+                p = r.resolve(&spot) => p,
+            };
+            inner.swarm.add_peers(&id, peers.clone()).await;
+            found.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 = peers;
+        });
+        cached
     }
 
     /// Waits after a failed `pick`; `false` = cancelled.
@@ -565,8 +575,8 @@ impl Ctx {
         // While downloading, the verified part is served to the swarm from this store.
         if self.inner.serve_partial {
             self.inner.provider.serve_partial(&self.id, store.as_ref().clone());
+            crate::announce_share(&self.inner, self.id);
         }
-        crate::announce_share(&self.inner, self.id);
         let res = self.transfer(&rec, root, &providers, &store, &dir).await;
         self.inner.provider.unserve_partial(&self.id);
         // Always close the store: it flushes the partial data that makes resume possible.
@@ -733,7 +743,10 @@ impl Ctx {
                             self.live.store(done, Ordering::Relaxed);
                             let rate = meter.update(done);
                             self.progress("Downloading", done, total, rate, peers);
-                            if done > 0 && last_have.is_none_or(|t| t.elapsed() >= HAVE_EVERY) {
+                            if self.inner.serve_partial
+                                && done > 0
+                                && last_have.is_none_or(|t| t.elapsed() >= HAVE_EVERY)
+                            {
                                 last_have = Some(Instant::now());
                                 self.inner.swarm.set_seeding(&self.id, Some(done)).await;
                             }
@@ -784,12 +797,15 @@ impl Ctx {
             if progressed {
                 backoff = Duration::from_secs(1);
             } else {
-                // Swarm peers that welcomed us but gave nothing are skipped for a while
-                // (the invite providers are always asked again).
+                // Partial copies that welcomed us but gave nothing (they lack the ranges we
+                // need) are skipped for a while; complete seeds and the invite providers
+                // are asked again after the usual backoff.
                 let until = Instant::now() + PEER_COOLDOWN;
                 let mut c = self.cooldown.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 for p in tried.iter().filter(|p| !providers.contains(p)) {
-                    c.insert(*p, until);
+                    if self.inner.swarm.have_of(&self.id, p).is_some_and(|h| h < total) {
+                        c.insert(*p, until);
+                    }
                 }
             }
             let held = self.held_pos.load(Ordering::Relaxed);
@@ -1296,7 +1312,7 @@ impl Node {
                 continue;
             }
             let reply =
-                crate::hello::ask(&inner.endpoint, origin, &nickname, Some(rec.id), rec.total_bytes).await;
+                crate::hello::ask(&inner.endpoint, origin, &nickname, Some(rec.id), rec.total_bytes, true).await;
             if let Some(crate::hello::Reply::Stopped { signature, .. }) = reply {
                 let msg = crate::swarm::Msg::Stopped {
                     root_hash: rec.id,

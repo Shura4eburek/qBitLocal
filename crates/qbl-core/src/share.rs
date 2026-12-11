@@ -330,7 +330,9 @@ struct State {
     /// Downloads in progress served to the swarm from their own store.
     partial: HashMap<Hash, BlobStore>,
     /// The share each peer asked about last (routes its blob connection).
-    hello_root: HashMap<EndpointId, Hash>,
+    /// Share each peer asked about; `None` once it asked about several (its blob
+    /// connection is then served from the main store only).
+    hello_root: HashMap<EndpointId, Option<Hash>>,
     /// Shares we stopped as the original sender (proof for late seeds).
     stopped: HashSet<Hash>,
     /// Bytes sent per (peer, share).
@@ -450,14 +452,20 @@ impl Provider {
     }
 
     pub(crate) fn unserve_partial(&self, root: &[u8; 32]) {
-        self.lock().partial.remove(&Hash::from_bytes(*root));
+        let root = Hash::from_bytes(*root);
+        let mut st = self.lock();
+        st.partial.remove(&root);
+        if !st.shares.contains_key(&root) {
+            st.sent_by.retain(|(_, r), _| *r != root);
+            st.peer_base.retain(|(_, r), _| *r != root);
+        }
     }
 
     /// Store for the blob connection of `peer`: the partial copy when the share it asked
     /// about is a download in progress here (and not served completely).
     fn store_for(&self, peer: &EndpointId) -> Option<BlobStore> {
         let st = self.lock();
-        let root = st.hello_root.get(peer)?;
+        let root = st.hello_root.get(peer)?.as_ref()?;
         if st.shares.contains_key(root) {
             return None;
         }
@@ -530,14 +538,30 @@ impl Provider {
         let Some(root) = hello.root.map(Hash::from_bytes) else {
             return Reply::Welcome { nickname };
         };
-        st.hello_root.insert(peer, root);
-        let sent = st.sent_by.get(&(peer, root)).copied().unwrap_or(0);
-        st.peer_base.insert((peer, root), (hello.have, sent));
         let served = st
             .shares
             .get(&root)
             .is_some_and(|l| l.rec.state == ShareState::Active)
             || st.partial.contains_key(&root);
+        if hello.probe {
+            return if served {
+                Reply::Welcome { nickname }
+            } else {
+                Reply::NotServed { nickname }
+            };
+        }
+        // One blob connection per peer carries every request: a partial store can only
+        // be used while the peer wants nothing else from us.
+        st.hello_root
+            .entry(peer)
+            .and_modify(|r| {
+                if *r != Some(root) {
+                    *r = None;
+                }
+            })
+            .or_insert(Some(root));
+        let sent = st.sent_by.get(&(peer, root)).copied().unwrap_or(0);
+        st.peer_base.insert((peer, root), (hello.have, sent));
         if !served {
             return Reply::NotServed { nickname };
         }
@@ -561,8 +585,14 @@ impl Provider {
 
     fn untrack(&self, conn: u64) {
         let mut st = self.lock();
-        st.conns.remove(&conn);
+        let peer = st.conns.remove(&conn).and_then(|c| c.peer);
         st.requests.retain(|(c, _), _| *c != conn);
+        // The peer's last connection is gone: forget which share it asked about.
+        if let Some(peer) = peer
+            && !st.conns.values().any(|c| c.peer == Some(peer))
+        {
+            st.hello_root.remove(&peer);
+        }
     }
 
     /// Decides whether a request for `hash` is served and remembers it for statistics.
@@ -677,6 +707,8 @@ impl Provider {
         st.members.retain(|_, r| *r != root);
         st.requests.retain(|_, r| *r != root);
         st.gate.forget_share(root);
+        st.sent_by.retain(|(_, r), _| *r != root);
+        st.peer_base.retain(|(_, r), _| *r != root);
         st.shares.remove(&root).map(|l| l.rec)
     }
 

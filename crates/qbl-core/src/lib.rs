@@ -220,8 +220,13 @@ pub(crate) fn announce_share(inner: &Arc<Inner>, root: [u8; 32]) {
         return;
     };
     let me = inner.endpoint.id();
-    tokio::spawn(async move {
-        r.announce(&rendezvous::Spot::share(&root), me, &[]).await;
+    let cancel = inner.cancel.clone();
+    inner.tasks.spawn(async move {
+        let spot = rendezvous::Spot::share(&root);
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            _ = r.announce(&spot, me, &[]) => {}
+        }
     });
 }
 

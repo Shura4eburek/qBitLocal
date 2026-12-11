@@ -64,14 +64,17 @@ where
 static STARTED_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Shows the main window, creating it again if it was closed to the tray (SC-006: the
-/// WebView is not kept alive in the tray, it holds most of the memory).
-pub(crate) fn show_main(app: &AppHandle) {
+/// WebView is not kept alive in the tray, it holds most of the memory). `true` = the
+/// window was created now, its page is not listening to events yet.
+pub(crate) fn show_main(app: &AppHandle) -> bool {
+    let mut created = false;
     let window = match app.get_webview_window("main") {
         Some(w) => w,
         None => {
             let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main") else {
-                return;
+                return false;
             };
+            created = true;
             match tauri::WebviewWindowBuilder::from_config(app, cfg).and_then(|b| b.build()) {
                 Ok(w) => {
                     if let Some(p) = profile() {
@@ -81,7 +84,7 @@ pub(crate) fn show_main(app: &AppHandle) {
                 }
                 Err(e) => {
                     tracing::warn!("failed to open the window: {e}");
-                    return;
+                    return false;
                 }
             }
         }
@@ -90,6 +93,7 @@ pub(crate) fn show_main(app: &AppHandle) {
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    created
 }
 
 /// Forwards core events to the UI (contracts/ipc.md) and shows the completion notification.
@@ -254,9 +258,18 @@ fn main() {
     // A profiled instance is a second copy for testing; it must not hand over to the first.
     if profile.is_none() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            show_main(app);
+            let created = show_main(app);
             if let Some(text) = invite_from_args(&args) {
-                let _ = app.emit("app://open-invite", json!({ "text": text }));
+                // A new page reads the pending invite on load; a running one gets the event.
+                if created {
+                    if let Some(state) = app.try_state::<AppState>()
+                        && let Ok(mut p) = state.pending_invite.lock()
+                    {
+                        *p = Some(text);
+                    }
+                } else {
+                    let _ = app.emit("app://open-invite", json!({ "text": text }));
+                }
             }
         }));
     }

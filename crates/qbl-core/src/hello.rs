@@ -1,4 +1,4 @@
-//! `qbl/hello/1`: nicknames and the admission of a receiver to a share (FR-012).
+//! `qbl/hello/2`: nicknames and the admission of a receiver to a share (FR-012).
 //!
 //! One bi-stream per exchange: the client writes a postcard `Hello` and finishes the
 //! stream, the server answers with a postcard `Reply`.
@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::share::Provider;
 
-pub const ALPN: &[u8] = b"qbl/hello/1";
-const VERSION: u16 = 1;
+pub const ALPN: &[u8] = b"qbl/hello/2";
+const VERSION: u16 = 2;
 const MAX_MSG: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -26,6 +26,9 @@ pub(crate) struct Hello {
     pub root: Option<[u8; 32]>,
     /// Bytes of the share the client already has (progress shown to the sender).
     pub have: u64,
+    /// Only asks whether the share is still served (a seed checking for `Stopped`):
+    /// takes no slot or queue place and is not shown as a receiver.
+    pub probe: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +107,7 @@ pub(crate) async fn ask(
     nickname: &str,
     root: Option<[u8; 32]>,
     have: u64,
+    probe: bool,
 ) -> Option<Reply> {
     let exchange = async {
         let conn = endpoint.connect(peer, ALPN).await.ok()?;
@@ -113,6 +117,7 @@ pub(crate) async fn ask(
             nickname: nickname.to_owned(),
             root,
             have,
+            probe,
         };
         send.write_all(&postcard::to_stdvec(&hello).ok()?).await.ok()?;
         send.finish().ok()?;

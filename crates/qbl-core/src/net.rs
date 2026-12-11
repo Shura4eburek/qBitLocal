@@ -236,6 +236,11 @@ impl Net {
 
     /// Stops protocols (blobs store is shut down by its handler) and closes the endpoint.
     pub async fn shutdown(self) -> Result<()> {
+        self.close().await
+    }
+
+    /// Same as [`Net::shutdown`] but through a shared reference.
+    pub async fn close(&self) -> Result<()> {
         self.router
             .shutdown()
             .await

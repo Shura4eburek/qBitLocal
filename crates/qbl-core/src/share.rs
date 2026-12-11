@@ -1,2 +1,839 @@
-//! TODO: see specs/001-p2p-file-share/tasks.md
+//! Outgoing shares: import of a file/folder as a collection, the provider-side gate
+//! (pause/stop/modified-source checks, upload statistics) and the invite of a share.
+//!
+//! Layout of a share: a `HashSeq` collection whose names are relative paths with `/`.
+//! The top-level component is always the file or folder name, so a single file is a
+//! collection of one item (`movie.mkv`) and a folder is `Photos/a/b.jpg`.
 
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use iroh::EndpointId;
+use iroh_blobs::api::Store as BlobStore;
+use iroh_blobs::api::TempTag;
+use iroh_blobs::api::blobs::AddPathOptions;
+use iroh_blobs::api::proto::{AddProgressItem, ImportMode};
+use iroh_blobs::format::collection::Collection;
+use iroh_blobs::hashseq::HashSeq;
+use iroh_blobs::provider::events::{
+    AbortReason, ConnectMode, EventMask, EventSender, ObserveMode, ProviderMessage, RequestMode,
+    ThrottleMode,
+};
+use iroh_blobs::{BlobFormat, Hash};
+use n0_future::StreamExt;
+use serde::{Deserialize, Serialize};
+
+use crate::events::{CoreEvent, EventBus, PeerInfo, PeerState, ProgressBatcher, ProgressItem, TransferKind};
+use crate::invite::InviteV1;
+use crate::store::{ShareRecord, ShareState, Store};
+use crate::{CoreError, Node, Result, blocking, id_from_hex, id_to_hex, ierr, now_secs, run_db};
+
+/// How often the sources of a share are re-checked while it is being served.
+const RECHECK_EVERY: Duration = Duration::from_secs(10);
+const PERSIST_EVERY: Duration = Duration::from_secs(5);
+const MANIFEST_DIR: &str = "share-manifests";
+
+pub(crate) fn share_tag(id: &[u8; 32]) -> String {
+    format!("qbl/share/{}", id_to_hex(id))
+}
+
+pub(crate) fn seed_tag(id: &[u8; 32]) -> String {
+    format!("qbl/seed/{}", id_to_hex(id))
+}
+
+/// A source file with the data needed to notice that it changed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FileStamp {
+    /// Name inside the collection.
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub mtime_ns: u128,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    files: Vec<FileStamp>,
+}
+
+fn mtime_ns(md: &fs::Metadata) -> u128 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or_default()
+}
+
+fn stamp(name: String, path: PathBuf, md: &fs::Metadata) -> FileStamp {
+    FileStamp {
+        name,
+        path,
+        size: md.len(),
+        mtime_ns: mtime_ns(md),
+    }
+}
+
+pub(crate) struct Scan {
+    pub name: String,
+    pub files: Vec<FileStamp>,
+}
+
+fn bad_name(path: &Path) -> CoreError {
+    CoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("name is not valid UTF-8: {}", path.display()),
+    ))
+}
+
+/// Lists the files of `path` (blocking).
+pub(crate) fn scan_path(path: &Path) -> Result<Scan> {
+    let md = fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => CoreError::NotFound(path.display().to_string()),
+        _ => CoreError::Io(e),
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| bad_name(path))?
+        .to_owned();
+    let mut files = Vec::new();
+    if md.is_file() {
+        files.push(stamp(name.clone(), path.to_path_buf(), &md));
+    } else if md.is_dir() {
+        walk(path, &name, &mut files)?;
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+    } else {
+        return Err(CoreError::NotFound(format!(
+            "not a file or folder: {}",
+            path.display()
+        )));
+    }
+    Ok(Scan { name, files })
+}
+
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileStamp>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let file_name = file_name.to_str().ok_or_else(|| bad_name(&path))?;
+        // Symlinks are skipped: they can point out of the folder or form loops.
+        let ty = entry.file_type()?;
+        let name = format!("{prefix}/{file_name}");
+        if ty.is_dir() {
+            walk(&path, &name, out)?;
+        } else if ty.is_file() {
+            let md = entry.metadata()?;
+            out.push(stamp(name, path, &md));
+        }
+    }
+    Ok(())
+}
+
+/// `Err(reason)` if a source file disappeared or changed (blocking).
+pub(crate) fn check_stamps(stamps: &[FileStamp]) -> std::result::Result<(), String> {
+    for s in stamps {
+        match fs::metadata(&s.path) {
+            Ok(md) if md.len() == s.size && mtime_ns(&md) == s.mtime_ns => {}
+            Ok(_) => return Err(format!("source file was modified: {}", s.name)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("source file was removed: {}", s.name));
+            }
+            Err(e) => return Err(format!("source file is unreadable: {}: {e}", s.name)),
+        }
+    }
+    Ok(())
+}
+
+/// Imports files without copying (`TryReference`) and stores them as a collection.
+/// The returned temp tag protects the collection (and so its files) until it is tagged.
+/// `progress` receives the number of bytes hashed so far.
+pub(crate) async fn import_collection(
+    store: &BlobStore,
+    items: &[FileStamp],
+    progress: impl Fn(u64),
+) -> Result<TempTag> {
+    let batch = store.blobs().batch().await.map_err(ierr)?;
+    let mut tags = Vec::with_capacity(items.len());
+    let mut entries = Vec::with_capacity(items.len());
+    let mut base = 0u64;
+    for item in items {
+        let mut stream = batch
+            .add_path_with_opts(AddPathOptions {
+                path: item.path.clone(),
+                format: BlobFormat::Raw,
+                mode: ImportMode::TryReference,
+            })
+            .stream()
+            .await;
+        let mut done = None;
+        while let Some(update) = stream.next().await {
+            match update {
+                AddProgressItem::OutboardProgress(offset) => progress(base + offset),
+                AddProgressItem::Done(tt) => done = Some(tt),
+                AddProgressItem::Error(e) => return Err(CoreError::Io(e)),
+                _ => {}
+            }
+        }
+        let tt = done.ok_or_else(|| CoreError::Internal("import ended without result".into()))?;
+        entries.push((item.name.clone(), tt.hash()));
+        tags.push(tt);
+        base += item.size;
+        progress(base);
+    }
+    let collection: Collection = entries.into_iter().collect();
+    collection.store(store).await.map_err(ierr)
+}
+
+/// Hashes of the hash sequence of `root` (meta blob and files).
+pub(crate) async fn load_members(store: &BlobStore, root: Hash) -> Result<HashSet<Hash>> {
+    let bytes = store.blobs().get_bytes(root).await.map_err(ierr)?;
+    let seq = HashSeq::try_from(bytes).map_err(ierr)?;
+    Ok(seq.iter().collect())
+}
+
+pub(crate) fn state_name(state: &ShareState) -> (&'static str, Option<String>) {
+    match state {
+        ShareState::Preparing { .. } => ("Preparing", None),
+        ShareState::Active => ("Active", None),
+        ShareState::Paused => ("Paused", None),
+        ShareState::Stopped => ("Stopped", None),
+        ShareState::Error { reason } => ("Error", Some(reason.clone())),
+    }
+}
+
+struct Live {
+    rec: ShareRecord,
+    stamps: Vec<FileStamp>,
+    /// Seeds (completed downloads) are served but have no record in the database.
+    persist: bool,
+    last_check: Instant,
+    last_uploaded: u64,
+    last_tick: Instant,
+    last_persist: Instant,
+    rate: u64,
+    dirty: bool,
+}
+
+#[derive(Default)]
+struct State {
+    shares: HashMap<Hash, Live>,
+    /// Meta blob / file hash -> root of the share it belongs to.
+    members: HashMap<Hash, Hash>,
+    /// (connection, request) -> root.
+    requests: HashMap<(u64, u64), Hash>,
+    conns: HashMap<u64, EndpointId>,
+}
+
+/// Provider-side state: which hashes may be served, upload counters.
+pub(crate) struct Provider {
+    state: Mutex<State>,
+    persist_lock: tokio::sync::Mutex<()>,
+    db: Arc<Store>,
+    bus: EventBus,
+    progress: ProgressBatcher,
+}
+
+impl Provider {
+    pub(crate) fn new(db: Arc<Store>, bus: EventBus, progress: ProgressBatcher) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            persist_lock: tokio::sync::Mutex::new(()),
+            db,
+            bus,
+            progress,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Provider hooks of iroh-blobs: only hashes of served shares are answered.
+    pub(crate) fn spawn_events(self: &Arc<Self>) -> EventSender {
+        let mask = EventMask {
+            connected: ConnectMode::Intercept,
+            get: RequestMode::Intercept,
+            get_many: RequestMode::Disabled,
+            push: RequestMode::Disabled,
+            observe: ObserveMode::Disabled,
+            throttle: ThrottleMode::Intercept,
+        };
+        let (tx, mut rx) = EventSender::channel(256, mask);
+        let this = self.clone();
+        // Ends when the blobs protocol (the sender side) is dropped.
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    ProviderMessage::ClientConnected(m) => {
+                        if let Some(id) = m.endpoint_id {
+                            this.lock().conns.insert(m.connection_id, id);
+                        }
+                        m.tx.send(Ok(())).await.ok();
+                    }
+                    ProviderMessage::ConnectionClosed(m) => {
+                        let mut st = this.lock();
+                        st.conns.remove(&m.connection_id);
+                        st.requests.retain(|(conn, _), _| *conn != m.connection_id);
+                    }
+                    ProviderMessage::GetRequestReceived(m) => {
+                        let this = this.clone();
+                        tokio::spawn(async move {
+                            let ok = this
+                                .authorize(m.connection_id, m.request_id, m.request.hash)
+                                .await;
+                            let answer = if ok { Ok(()) } else { Err(AbortReason::Permission) };
+                            m.tx.send(answer).await.ok();
+                        });
+                    }
+                    ProviderMessage::Throttle(m) => {
+                        this.on_sent(m.connection_id, m.request_id, m.size);
+                        m.tx.send(Ok(())).await.ok();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        tx
+    }
+
+    /// Decides whether a request for `hash` is served and remembers it for statistics.
+    async fn authorize(&self, conn: u64, request: u64, hash: Hash) -> bool {
+        let (root, recheck) = {
+            let mut st = self.lock();
+            let root = if st.shares.contains_key(&hash) {
+                hash
+            } else if let Some(root) = st.members.get(&hash) {
+                *root
+            } else {
+                return false;
+            };
+            let Some(live) = st.shares.get_mut(&root) else {
+                return false;
+            };
+            if live.rec.state != ShareState::Active {
+                return false;
+            }
+            let recheck = if !live.stamps.is_empty() && live.last_check.elapsed() >= RECHECK_EVERY {
+                live.last_check = Instant::now();
+                Some(live.stamps.clone())
+            } else {
+                None
+            };
+            (root, recheck)
+        };
+        if let Some(stamps) = recheck {
+            let verdict = blocking(move || Ok(check_stamps(&stamps)))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            if let Err(reason) = verdict {
+                self.set_state(&root.as_bytes().to_owned(), ShareState::Error { reason })
+                    .await;
+                return false;
+            }
+        }
+        self.lock().requests.insert((conn, request), root);
+        true
+    }
+
+    fn on_sent(&self, conn: u64, request: u64, size: u64) {
+        let mut st = self.lock();
+        let Some(root) = st.requests.get(&(conn, request)).copied() else {
+            return;
+        };
+        if let Some(live) = st.shares.get_mut(&root) {
+            live.rec.uploaded_bytes += size;
+            live.dirty = true;
+        }
+    }
+
+    /// Starts serving a share.
+    pub(crate) fn insert(
+        &self,
+        rec: ShareRecord,
+        members: HashSet<Hash>,
+        stamps: Vec<FileStamp>,
+        persist: bool,
+    ) {
+        let root = Hash::from_bytes(rec.id);
+        let now = Instant::now();
+        let mut st = self.lock();
+        for m in members {
+            st.members.insert(m, root);
+        }
+        let last_uploaded = rec.uploaded_bytes;
+        st.shares.insert(
+            root,
+            Live {
+                rec,
+                stamps,
+                persist,
+                last_check: now,
+                last_uploaded,
+                last_tick: now,
+                last_persist: now,
+                rate: 0,
+                dirty: false,
+            },
+        );
+    }
+
+    /// Stops serving; returns the record at that moment.
+    pub(crate) fn remove(&self, id: &[u8; 32]) -> Option<ShareRecord> {
+        let root = Hash::from_bytes(*id);
+        let mut st = self.lock();
+        st.members.retain(|_, r| *r != root);
+        st.requests.retain(|_, r| *r != root);
+        st.shares.remove(&root).map(|l| l.rec)
+    }
+
+    pub(crate) fn state_of(&self, id: &[u8; 32]) -> Option<ShareState> {
+        self.lock()
+            .shares
+            .get(&Hash::from_bytes(*id))
+            .map(|l| l.rec.state.clone())
+    }
+
+    /// Live byte counter (the database is updated every few seconds).
+    pub(crate) fn uploaded(&self, id: &[u8; 32]) -> Option<u64> {
+        self.lock()
+            .shares
+            .get(&Hash::from_bytes(*id))
+            .map(|l| l.rec.uploaded_bytes)
+    }
+
+    pub(crate) fn peers(&self, id: &[u8; 32]) -> Vec<EndpointId> {
+        let root = Hash::from_bytes(*id);
+        let st = self.lock();
+        let mut seen = HashSet::new();
+        st.requests
+            .iter()
+            .filter(|(_, r)| **r == root)
+            .filter_map(|((conn, _), _)| st.conns.get(conn).copied())
+            .filter(|id| seen.insert(*id))
+            .collect()
+    }
+
+    /// Changes the state of a served share, persists it and notifies the UI.
+    pub(crate) async fn set_state(&self, id: &[u8; 32], state: ShareState) {
+        {
+            let mut st = self.lock();
+            let Some(live) = st.shares.get_mut(&Hash::from_bytes(*id)) else {
+                return;
+            };
+            if live.rec.state == state {
+                return;
+            }
+            live.rec.state = state.clone();
+            live.dirty = true;
+        }
+        self.emit_state(id, &state);
+        self.persist(id).await;
+    }
+
+    pub(crate) fn emit_state(&self, id: &[u8; 32], state: &ShareState) {
+        let (name, error) = state_name(state);
+        self.bus.emit(CoreEvent::TransferState {
+            id: id_to_hex(id),
+            state: name.to_owned(),
+            error,
+        });
+    }
+
+    /// Writes the current record of a persistent share. Writes are serialized so that an
+    /// older snapshot never overwrites a newer one.
+    pub(crate) async fn persist(&self, id: &[u8; 32]) {
+        let _guard = self.persist_lock.lock().await;
+        let rec = {
+            let mut st = self.lock();
+            match st.shares.get_mut(&Hash::from_bytes(*id)) {
+                Some(live) if live.persist => {
+                    live.dirty = false;
+                    live.last_persist = Instant::now();
+                    live.rec.clone()
+                }
+                _ => return,
+            }
+        };
+        if let Err(e) = run_db(self.db.clone(), move |db| db.put_share(&rec)).await {
+            tracing::warn!("cannot save share: {e}");
+        }
+    }
+
+    /// Once per second: upload rates, progress events, periodic persistence.
+    pub(crate) async fn tick(&self) {
+        let mut to_persist = Vec::new();
+        {
+            let mut st = self.lock();
+            let mut peers: HashMap<Hash, HashSet<u64>> = HashMap::new();
+            for ((conn, _), root) in &st.requests {
+                peers.entry(*root).or_default().insert(*conn);
+            }
+            let now = Instant::now();
+            for (root, live) in st.shares.iter_mut() {
+                if !live.persist {
+                    continue;
+                }
+                let secs = now.duration_since(live.last_tick).as_secs_f64().max(0.001);
+                let delta = live.rec.uploaded_bytes.saturating_sub(live.last_uploaded);
+                let previous_rate = live.rate;
+                live.rate = (delta as f64 / secs) as u64;
+                live.last_uploaded = live.rec.uploaded_bytes;
+                live.last_tick = now;
+                if delta > 0 || previous_rate > 0 {
+                    let (state, _) = state_name(&live.rec.state);
+                    self.progress.update(ProgressItem {
+                        id: id_to_hex(&live.rec.id),
+                        kind: TransferKind::Share,
+                        state: state.to_owned(),
+                        done: live.rec.uploaded_bytes,
+                        total: live.rec.total_size,
+                        down_rate: 0,
+                        up_rate: live.rate,
+                        eta_s: None,
+                        peers: peers.get(root).map_or(0, |p| p.len() as u32),
+                    });
+                }
+                if live.dirty && (delta == 0 || live.last_persist.elapsed() >= PERSIST_EVERY) {
+                    to_persist.push(live.rec.id);
+                }
+            }
+        }
+        for id in to_persist {
+            self.persist(&id).await;
+        }
+    }
+
+    /// Writes every dirty record (shutdown).
+    pub(crate) async fn flush(&self) {
+        let ids: Vec<[u8; 32]> = self
+            .lock()
+            .shares
+            .values()
+            .filter(|l| l.persist && l.dirty)
+            .map(|l| l.rec.id)
+            .collect();
+        for id in ids {
+            self.persist(&id).await;
+        }
+    }
+}
+
+fn manifest_path(data_dir: &Path, id: &[u8; 32]) -> PathBuf {
+    data_dir.join(MANIFEST_DIR).join(format!("{}.json", id_to_hex(id)))
+}
+
+fn write_manifest(data_dir: &Path, id: &[u8; 32], files: &[FileStamp]) -> Result<()> {
+    let path = manifest_path(data_dir, id);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let bytes = serde_json::to_vec(&Manifest {
+        files: files.to_vec(),
+    })
+    .map_err(ierr)?;
+    crate::settings::write_atomic(&path, &bytes)
+}
+
+fn read_manifest(data_dir: &Path, id: &[u8; 32]) -> Vec<FileStamp> {
+    fs::read(manifest_path(data_dir, id))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
+        .map(|m| m.files)
+        .unwrap_or_default()
+}
+
+impl Node {
+    /// Imports a file or folder and starts serving it.
+    ///
+    /// Deviation from contracts/ipc.md: the call returns when the import is finished
+    /// (the id of a share is the root hash, unknown before). While it runs, `Preparing`
+    /// progress is emitted with the id `pending:<path>`.
+    pub async fn create_share(&self, path: impl AsRef<Path>) -> Result<ShareRecord> {
+        let inner = &self.inner;
+        let path = std::path::absolute(path.as_ref())?;
+        let started = now_secs();
+        let scan = {
+            let path = path.clone();
+            blocking(move || scan_path(&path)).await?
+        };
+        if scan.files.is_empty() {
+            return Err(CoreError::NotFound("nothing to share: no files".into()));
+        }
+        let total: u64 = scan.files.iter().map(|f| f.size).sum();
+        let pending = format!("pending:{}", path.display());
+        let report = {
+            let (progress, pending) = (inner.progress.clone(), pending.clone());
+            move |done: u64| {
+                progress.update(ProgressItem {
+                    id: pending.clone(),
+                    kind: TransferKind::Share,
+                    state: "Preparing".into(),
+                    done,
+                    total,
+                    down_rate: 0,
+                    up_rate: 0,
+                    eta_s: None,
+                    peers: 0,
+                });
+            }
+        };
+        report(0);
+        inner.bus.emit(CoreEvent::TransferState {
+            id: pending,
+            state: "Preparing".into(),
+            error: None,
+        });
+        let tt = tokio::select! {
+            _ = inner.cancel.cancelled() => {
+                return Err(CoreError::Internal("node is shutting down".into()));
+            }
+            tt = import_collection(inner.blobs.as_ref(), &scan.files, report) => tt?,
+        };
+        let root = tt.hash();
+        let id = *root.as_bytes();
+        inner
+            .blobs
+            .tags()
+            .set(share_tag(&id), tt.hash_and_format())
+            .await
+            .map_err(ierr)?;
+        let members = load_members(inner.blobs.as_ref(), root).await?;
+        drop(tt);
+
+        let old = inner.db(move |db| db.get_share(&id)).await?;
+        let rec = ShareRecord {
+            id,
+            name: scan.name,
+            source_path: path,
+            total_size: total,
+            file_count: u32::try_from(scan.files.len()).unwrap_or(u32::MAX),
+            created_at: started,
+            state: ShareState::Active,
+            uploaded_bytes: old.map_or(0, |o| o.uploaded_bytes),
+        };
+        {
+            let (dir, files, rec) = (inner.data_dir.clone(), scan.files.clone(), rec.clone());
+            inner
+                .db(move |db| {
+                    write_manifest(&dir, &rec.id, &files)?;
+                    db.put_share(&rec)
+                })
+                .await?;
+        }
+        inner.provider.remove(&id);
+        inner.provider.insert(rec.clone(), members, scan.files, true);
+        inner.provider.emit_state(&id, &ShareState::Active);
+        Ok(rec)
+    }
+
+    /// Shares, newest first; `uploaded_bytes` is the live counter.
+    pub async fn list_shares(&self) -> Result<Vec<ShareRecord>> {
+        let mut list = self.inner.db(|db| db.list_shares()).await?;
+        for rec in &mut list {
+            if let Some(n) = self.inner.provider.uploaded(&rec.id) {
+                rec.uploaded_bytes = n;
+            }
+        }
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(list)
+    }
+
+    async fn share_record(&self, id: &str) -> Result<ShareRecord> {
+        let id = id_from_hex(id)?;
+        let mut rec = self
+            .inner
+            .db(move |db| db.get_share(&id))
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("share {}", id_to_hex(&id))))?;
+        if let Some(n) = self.inner.provider.uploaded(&id) {
+            rec.uploaded_bytes = n;
+        }
+        Ok(rec)
+    }
+
+    pub async fn pause_share(&self, id: &str) -> Result<()> {
+        let rec = self.share_record(id).await?;
+        match self.inner.provider.state_of(&rec.id) {
+            Some(ShareState::Active) => {
+                self.inner.provider.set_state(&rec.id, ShareState::Paused).await;
+                Ok(())
+            }
+            Some(ShareState::Paused) => Ok(()),
+            _ => Err(CoreError::Internal(format!(
+                "cannot pause a share in state {:?}",
+                rec.state
+            ))),
+        }
+    }
+
+    /// Resumes a paused share; a share in `Error` is re-checked first.
+    pub async fn resume_share(&self, id: &str) -> Result<()> {
+        let rec = self.share_record(id).await?;
+        let provider = &self.inner.provider;
+        match provider.state_of(&rec.id) {
+            Some(ShareState::Active) => Ok(()),
+            Some(ShareState::Paused | ShareState::Error { .. }) => {
+                let dir = self.inner.data_dir.clone();
+                let rid = rec.id;
+                let verdict = blocking(move || Ok(check_stamps(&read_manifest(&dir, &rid)))).await?;
+                let state = match verdict {
+                    Ok(()) => ShareState::Active,
+                    Err(reason) => ShareState::Error { reason },
+                };
+                provider.set_state(&rec.id, state).await;
+                Ok(())
+            }
+            _ => Err(CoreError::Internal(format!(
+                "cannot resume a share in state {:?}",
+                rec.state
+            ))),
+        }
+    }
+
+    /// Final: the tag is deleted and requests for the share are rejected from now on.
+    pub async fn stop_share(&self, id: &str) -> Result<()> {
+        let mut rec = self.share_record(id).await?;
+        if rec.state == ShareState::Stopped {
+            return Ok(());
+        }
+        self.inner.provider.remove(&rec.id);
+        self.inner
+            .blobs
+            .tags()
+            .delete(share_tag(&rec.id))
+            .await
+            .map_err(ierr)?;
+        rec.state = ShareState::Stopped;
+        let saved = rec.clone();
+        self.inner.db(move |db| db.put_share(&saved)).await?;
+        self.inner.provider.emit_state(&rec.id, &ShareState::Stopped);
+        Ok(())
+    }
+
+    /// Invite of a share with this node as the only provider.
+    pub async fn share_invite(&self, id: &str) -> Result<InviteV1> {
+        let rec = self.share_record(id).await?;
+        if rec.state == ShareState::Stopped {
+            return Err(CoreError::Internal("the share is stopped".into()));
+        }
+        Ok(InviteV1::new(
+            rec.id,
+            rec.name,
+            rec.total_size,
+            rec.file_count,
+            vec![self.endpoint_addr()],
+            now_secs(),
+        ))
+    }
+
+    /// Invite as text (`qbl1...`), the `share_invite` command payload.
+    pub async fn share_invite_text(&self, id: &str) -> Result<String> {
+        Ok(self.share_invite(id).await?.encode())
+    }
+
+    /// Writes the `.qbl` file.
+    pub async fn save_invite(&self, id: &str, path: impl AsRef<Path>) -> Result<()> {
+        let contents = self.share_invite(id).await?.to_file_contents();
+        tokio::fs::write(path.as_ref(), contents).await?;
+        Ok(())
+    }
+
+    /// Source files of an `Error` share can be inspected through the record state.
+    pub(crate) async fn restore_shares(&self) -> Result<()> {
+        let inner = &self.inner;
+        let list = inner.db(|db| db.list_shares()).await?;
+        for mut rec in list {
+            match rec.state {
+                ShareState::Stopped => continue,
+                ShareState::Preparing { .. } => {
+                    rec.state = ShareState::Error {
+                        reason: "preparation was interrupted".into(),
+                    };
+                }
+                _ => {}
+            }
+            let root = Hash::from_bytes(rec.id);
+            let members = match load_members(inner.blobs.as_ref(), root).await {
+                Ok(m) => m,
+                Err(e) => {
+                    rec.state = ShareState::Error {
+                        reason: format!("share data is missing: {e}"),
+                    };
+                    HashSet::new()
+                }
+            };
+            let (dir, id) = (inner.data_dir.clone(), rec.id);
+            let stamps = blocking(move || Ok(read_manifest(&dir, &id))).await?;
+            if rec.state == ShareState::Active {
+                let s = stamps.clone();
+                if let Err(reason) = blocking(move || Ok(check_stamps(&s))).await? {
+                    rec.state = ShareState::Error { reason };
+                }
+            }
+            let saved = rec.clone();
+            inner.db(move |db| db.put_share(&saved)).await?;
+            inner.provider.insert(rec, members, stamps, true);
+        }
+        Ok(())
+    }
+
+    /// Peers currently fetching a share (for `peers_of`).
+    pub(crate) async fn share_peers(&self, id: &[u8; 32]) -> Vec<PeerInfo> {
+        let mut out = Vec::new();
+        for peer in self.inner.provider.peers(id) {
+            out.push(PeerInfo {
+                endpoint_id: peer.to_string(),
+                nickname: None,
+                conn_type: crate::conn_type(&self.inner, peer).await,
+                rtt_ms: None,
+                down_rate: 0,
+                up_rate: 0,
+                progress: None,
+                state: PeerState::Active,
+            });
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_names_use_slashes_and_stamps_detect_changes() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().join("Photos");
+        fs::create_dir_all(root.join("sub")).expect("mkdir");
+        fs::write(root.join("a.txt"), b"hello").expect("write");
+        fs::write(root.join("sub").join("б.txt"), b"x").expect("write");
+        let scan = scan_path(&root).expect("scan");
+        assert_eq!(scan.name, "Photos");
+        let names: Vec<_> = scan.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Photos/a.txt", "Photos/sub/б.txt"]);
+        assert!(check_stamps(&scan.files).is_ok());
+
+        fs::write(root.join("a.txt"), b"hello!").expect("write");
+        assert!(check_stamps(&scan.files).is_err());
+        fs::remove_file(root.join("sub").join("б.txt")).expect("rm");
+        assert!(check_stamps(&scan.files[1..]).unwrap_err().contains("removed"));
+    }
+
+    #[test]
+    fn single_file_is_a_one_item_collection() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let f = dir.path().join("movie.mkv");
+        fs::write(&f, b"data").expect("write");
+        let scan = scan_path(&f).expect("scan");
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.files[0].name, "movie.mkv");
+        assert!(matches!(
+            scan_path(&dir.path().join("nope")),
+            Err(CoreError::NotFound(_))
+        ));
+    }
+}

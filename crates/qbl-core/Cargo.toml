@@ -25,6 +25,8 @@ n0-future = "0.3.2"
 bytes = "1.12.2"
 dirs = "7.0.0"
 postcard = { version = "1.2.0", features = ["use-std"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+fs4 = "0.13"
 
 [dev-dependencies]
 tempfile = "3.27.0"

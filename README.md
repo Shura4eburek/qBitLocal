@@ -49,11 +49,16 @@
 - Издатель не публикует версию не выше последней; клиент принимает только версии выше уже известной. Откат версии отвергается.
 - Скачанный файл сверяется по BLAKE3 с манифестом; при несовпадении `dest` не меняется.
 
+Документы и файлы по хешу:
+- **Документы** (`qbl-publish doc <kind> <файл>`, до 4 МиБ): например, каталог. Каждый документ подписан ключом издателя, для каждого вида действует последний по номеру `seq`. Клиент читает его через `Channel::document(kind)` и получает событие `ChannelEvent::Document`.
+- **Файлы по хешу** (`Channel::fetch_blob`): сначала зеркала (`qbl-seed --blobs <папка>`), затем участники, раздающие файл (`Channel::provide`), затем запасные ссылки. Результат сверяется по BLAKE3.
+- Узлы 002 в том же канале продолжают работать с версиями, документы и объявления 003 они пропускают.
+
 Инструкции:
 - Сид на Android: [docs/seed-termux.md](docs/seed-termux.md)
 - Сид на Windows: [docs/seed-windows.md](docs/seed-windows.md)
 - CLI: [specs/002-update-channel/contracts/cli.md](specs/002-update-channel/contracts/cli.md)
-- Встраивание: [specs/002-update-channel/contracts/embed-api.md](specs/002-update-channel/contracts/embed-api.md)
+- Встраивание: [specs/002-update-channel/contracts/embed-api.md](specs/002-update-channel/contracts/embed-api.md), документы и файлы — [specs/003-channel-docs-blobs/contracts/embed-api.md](specs/003-channel-docs-blobs/contracts/embed-api.md)
 - Быстрая проверка: [specs/002-update-channel/quickstart.md](specs/002-update-channel/quickstart.md)
 
 ## Сборка из исходников

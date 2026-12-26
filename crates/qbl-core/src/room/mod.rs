@@ -67,6 +67,8 @@ pub(crate) enum ChannelIn {
 
 /// ((root hash, file), author nickname).
 pub(crate) type RoomFileEntry = (([u8; 32], FileInfo), Option<String>);
+/// A document header in the log: its key, the signed doc and its rank.
+type DocLogEntry = (EventKey, SignedDoc, (u64, [u8; 32]));
 
 #[derive(Debug, Clone)]
 pub(crate) struct FileInfo {
@@ -1328,7 +1330,7 @@ impl Rooms {
             let Some(ch) = &live.channel else { return Vec::new() };
             (live.topic, ch.publisher)
         };
-        let mut best: HashMap<String, (EventKey, SignedDoc, (u64, [u8; 32]))> = HashMap::new();
+        let mut best: HashMap<String, DocLogEntry> = HashMap::new();
         let mut worse = Vec::new();
         let mut after = None;
         loop {

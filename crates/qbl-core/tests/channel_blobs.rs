@@ -177,7 +177,7 @@ async fn tiers_mismatch_cancel_and_members_only() {
     let h3 = Hash::new(&body);
     let srv = http(body.clone(), false).await;
     let (seen, cb) = sources();
-    let out = client.fetch_blob(h3, body.len() as u64, &w.dest("c.bin"), cb, &[srv.url.clone()]).await.unwrap();
+    let out = client.fetch_blob(h3, body.len() as u64, &w.dest("c.bin"), cb, std::slice::from_ref(&srv.url)).await.unwrap();
     assert_eq!(std::fs::read(out).unwrap(), body);
     assert!(matches!(seen.lock().unwrap().last(), Some(BlobSource::Url(_))));
 
@@ -186,7 +186,7 @@ async fn tiers_mismatch_cancel_and_members_only() {
     let longer = http([body.clone(), vec![0; 10]].concat(), false).await;
     for srv in [&wrong, &longer] {
         let dest = w.dest("d.bin");
-        let err = client.fetch_blob(h3, body.len() as u64, &dest, |_| {}, &[srv.url.clone()]).await.unwrap_err();
+        let err = client.fetch_blob(h3, body.len() as u64, &dest, |_| {}, std::slice::from_ref(&srv.url)).await.unwrap_err();
         assert!(matches!(err, ChannelError::HashMismatch), "{err:?}");
         assert!(!dest.exists());
         assert!(no_temp_files(dest.parent().unwrap()));
@@ -347,7 +347,7 @@ async fn client_provides_bloom_and_002_member() {
     };
     let srv = http(content.clone(), false).await;
     let (seen, cbk) = sources();
-    cc.fetch_blob(h, content.len() as u64, &w.dest("fp.bin"), cbk, &[srv.url.clone()]).await.unwrap();
+    cc.fetch_blob(h, content.len() as u64, &w.dest("fp.bin"), cbk, std::slice::from_ref(&srv.url)).await.unwrap();
     assert!(matches!(seen.lock().unwrap().last(), Some(BlobSource::Url(_))));
 
     // The muted member is online but announces nothing.

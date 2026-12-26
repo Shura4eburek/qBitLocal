@@ -89,6 +89,13 @@ pub struct NetStatus {
     pub direct_addrs_count: usize,
 }
 
+/// Test switch for manual relay checks (quickstart §9): with `QBL_FORCE_RELAY=1` in the
+/// environment the endpoint has no IP transports, so it can only talk through the relay.
+/// Off by default; never set it in production.
+fn force_relay() -> bool {
+    std::env::var("QBL_FORCE_RELAY").is_ok_and(|v| v == "1")
+}
+
 /// Builder: protocols must be registered before the router starts.
 pub struct NetBuilder {
     cfg: NetConfig,
@@ -129,7 +136,11 @@ impl NetBuilder {
         }
         .secret_key(cfg.secret_key.clone())
         .relay_mode(cfg.relay.mode());
-        if !cfg.bind_addrs.is_empty() {
+        if force_relay() {
+            // No IP transports: every connection goes through the relay.
+            tracing::warn!("QBL_FORCE_RELAY=1: direct paths are disabled, relay only");
+            b = b.clear_ip_transports();
+        } else if !cfg.bind_addrs.is_empty() {
             b = b.clear_ip_transports();
             for a in &cfg.bind_addrs {
                 b = b

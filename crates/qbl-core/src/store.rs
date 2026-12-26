@@ -25,6 +25,34 @@ const ROOMS: Table<16> = TableDefinition::new("rooms");
 const ROOM_PEERS: Table<16> = TableDefinition::new("room_peers");
 /// Key: room_id ‖ lamport (big-endian) ‖ event_id, so byte order is (room, lamport, id).
 const ROOM_EVENTS: Table<EVENT_KEY_LEN> = TableDefinition::new("room_events");
+/// Update channels by channel ID (specs/002-update-channel, data-model ChannelRecord).
+const CHANNELS: Table<16> = TableDefinition::new("channels");
+
+/// Role of this node in an update channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelRole {
+    Client,
+    Seed,
+    Publisher,
+}
+
+/// An update channel this node has opened. Its events live in `room_events` under the
+/// channel room secret (`RoomSecret::channel_room`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRecord {
+    /// Channel ID (the secret shown to people, not the derived room secret).
+    pub id: [u8; 16],
+    pub publisher: [u8; 32],
+    pub role: ChannelRole,
+    /// Versions kept in the cache.
+    pub keep: u8,
+    /// Highest valid version seen: (semver text, manifest id). Never decreases.
+    pub highest: Option<(String, [u8; 32])>,
+    /// Publisher only: last version published from this node.
+    pub last_published: Option<String>,
+    /// Unix seconds.
+    pub joined_at: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShareState {
@@ -163,6 +191,7 @@ impl Store {
             tx.open_table(table).map_err(db_err)?;
         }
         tx.open_table(ROOM_EVENTS).map_err(db_err)?;
+        tx.open_table(CHANNELS).map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(Self { db })
     }
@@ -228,6 +257,24 @@ impl Store {
         }
         tx.commit().map_err(db_err)?;
         Ok(existed)
+    }
+
+    pub fn put_channel(&self, record: &ChannelRecord) -> Result<()> {
+        self.put(CHANNELS, record.id, record)
+    }
+
+    pub fn get_channel(&self, id: &[u8; 16]) -> Result<Option<ChannelRecord>> {
+        self.get(CHANNELS, *id)
+    }
+
+    pub fn list_channels(&self) -> Result<Vec<ChannelRecord>> {
+        self.list(CHANNELS)
+    }
+
+    /// Returns whether the record existed. The log is removed with `delete_room` of the
+    /// channel room secret.
+    pub fn delete_channel(&self, id: &[u8; 16]) -> Result<bool> {
+        self.delete(CHANNELS, *id)
     }
 
     /// Replaces the bootstrap cache of a room. Size limit and LRU order are the caller's job.
@@ -377,6 +424,27 @@ mod tests {
 
     fn texts(events: Vec<(EventKey, String)>) -> Vec<String> {
         events.into_iter().map(|(_, text)| text).collect()
+    }
+
+    #[test]
+    fn channel_crud_survives_reopen() {
+        let (dir, store) = store();
+        let rec = ChannelRecord {
+            id: [3; 16],
+            publisher: [4; 32],
+            role: ChannelRole::Seed,
+            keep: 3,
+            highest: Some(("1.2.0".into(), [5; 32])),
+            last_published: None,
+            joined_at: 7,
+        };
+        store.put_channel(&rec).unwrap();
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.get_channel(&rec.id).unwrap(), Some(rec.clone()));
+        assert_eq!(store.list_channels().unwrap(), vec![rec.clone()]);
+        assert!(store.delete_channel(&rec.id).unwrap());
+        assert_eq!(store.get_channel(&rec.id).unwrap(), None);
     }
 
     #[test]

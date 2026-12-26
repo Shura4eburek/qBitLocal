@@ -490,7 +490,7 @@ impl Meter {
 }
 
 /// Free space for the files of a download (or the test override).
-async fn free_space(inner: &Inner, target: &Path) -> Result<u64> {
+pub(crate) async fn free_space(inner: &Inner, target: &Path) -> Result<u64> {
     if let Some(v) = &inner.free_space {
         return Ok(v.load(Ordering::Relaxed));
     }
@@ -1226,7 +1226,7 @@ impl Node {
     }
 
     /// Collection of an invite through a throw-away in-memory store.
-    async fn fetch_files(&self, invite: &InviteV1, timeout: Duration) -> Option<Vec<FileMeta>> {
+    pub(crate) async fn fetch_files(&self, invite: &InviteV1, timeout: Duration) -> Option<Vec<FileMeta>> {
         for p in &invite.providers {
             self.inner.lookup.add_endpoint_info(p.clone());
         }
@@ -1302,7 +1302,9 @@ impl Node {
             state: DownloadState::Queued,
             downloaded_bytes: 0,
             total_bytes: needed,
-            seeding: settings.keep_seeding_after_complete,
+            // Channel releases always become seeds; `ChannelOptions::seed = false` stops
+            // serving after the check (specs/002-update-channel FR-020).
+            seeding: settings.keep_seeding_after_complete || inner.is_channel_root(&id),
         };
         let saved = rec.clone();
         // A concurrent start of the same invite: the first record wins.
@@ -1478,6 +1480,12 @@ impl Node {
     /// The original sender stopped the share: stop serving our completed copy (FR-010).
     pub(crate) async fn stop_seeding(&self, id: [u8; 32]) {
         let inner = &self.inner;
+        // Releases of update channels ignore `Stopped`: the origin of a synthesized invite
+        // is whoever relayed the manifest, not the publisher (specs/002-update-channel R3).
+        if inner.is_channel_root(&id) {
+            tracing::debug!("ignored Stopped for a channel release {}", id_to_hex(&id));
+            return;
+        }
         let own = matches!(inner.db(move |db| db.get_share(&id)).await, Ok(Some(_)));
         let rec = inner.db(move |db| db.get_download(&id)).await.ok().flatten();
         if own || rec.is_none() {
@@ -1533,6 +1541,20 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Files a completed download exported, in collection order.
+    pub(crate) async fn exported_files(&self, id: &[u8; 32]) -> Vec<PathBuf> {
+        let path = manifest_path(&self.inner.data_dir, id);
+        blocking(move || {
+            Ok(std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<DownloadManifest>(&b).ok())
+                .map(|m| m.files.into_iter().map(|f| f.path).collect())
+                .unwrap_or_default())
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Directory of the files of a download (for "open folder"): the first exported file.
@@ -1591,7 +1613,7 @@ impl Node {
         Ok(())
     }
 
-    async fn restore_seed(&self, rec: &DownloadRecord) {
+    pub(crate) async fn restore_seed(&self, rec: &DownloadRecord) {
         let inner = &self.inner;
         let tagged = matches!(inner.blobs.tags().get(seed_tag(&rec.id)).await, Ok(Some(_)));
         if !tagged {

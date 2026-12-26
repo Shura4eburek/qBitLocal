@@ -10,7 +10,7 @@ pub mod event;
 pub mod id;
 pub(crate) mod sync;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,14 @@ use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender};
 use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use self::event::{Body, DEFAULT_MEMBERS, RoomEvent, SignedEvent, Unsigned};
+use self::event::{Body, DEFAULT_MEMBERS, MAX_MEMBERS, RoomEvent, SignedEvent, Unsigned};
 use self::id::RoomSecret;
+use crate::channel::manifest::{PublisherPub, SignedManifest};
+#[cfg(test)]
+use crate::channel::manifest::PublisherSecret;
 use crate::rendezvous::Rendezvous;
 use self::sync::{PullError, SyncBackend};
 use crate::events::{CoreEvent, EventBus, OnlinePeer};
@@ -39,6 +43,8 @@ const MAX_KNOWN_PEERS: usize = 64;
 const CATCH_UP_WINDOW: u64 = 200;
 const JOIN_RESOLVE_RETRIES: u32 = 2;
 const JOIN_RESOLVE_PAUSE: Duration = Duration::from_secs(2);
+/// A channel without online peers looks them up again this often.
+const CHANNEL_RESOLVE_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum RoomMsg {
@@ -73,6 +79,21 @@ struct Live {
     nicknames: HashMap<EndpointId, String>,
     files: HashMap<[u8; 32], FileInfo>,
     last_publish: Option<Instant>,
+    /// Update channel: only `Release` events signed by this publisher are accepted.
+    channel: Option<ChannelLive>,
+}
+
+/// Channel part of a [`Live`] (specs/002-update-channel, research R1).
+struct ChannelLive {
+    publisher: PublisherPub,
+    /// New manifests, in arrival order (consumer: `channel::Channel`).
+    releases: mpsc::UnboundedSender<SignedManifest>,
+    last_resolve: Option<Instant>,
+    /// Last successful pull of the log from a member.
+    last_answer: Option<Instant>,
+    /// Manifest ids already in the log: a relayed copy under a new Lamport time is a
+    /// new event, but must not grow the log (each pull sends the whole log).
+    seen: HashSet<[u8; 32]>,
 }
 
 impl Live {
@@ -90,6 +111,7 @@ impl Live {
             nicknames: HashMap::new(),
             files: HashMap::new(),
             last_publish: None,
+            channel: None,
         }
     }
 
@@ -102,12 +124,40 @@ impl Live {
             .collect()
     }
 
+    /// Where a catch-up pull starts. A channel always pulls the whole log: a relayed
+    /// manifest with a huge Lamport time must not move the cursor past new releases
+    /// (specs/002-update-channel research R1).
+    fn catch_up_after(&self) -> Option<EventKey> {
+        if self.channel.is_some() {
+            return None;
+        }
+        (self.lamport > CATCH_UP_WINDOW).then(|| EventKey {
+            lamport: self.lamport - CATCH_UP_WINDOW,
+            id: [0; 32],
+        })
+    }
+
     /// Room rules that need the state; `true` = the event is accepted.
     fn admits(&self, ev: &RoomEvent) -> bool {
         let Ok(author) = EndpointId::from_bytes(&ev.ev.author) else {
             return false;
         };
+        if let Some(ch) = &self.channel {
+            // In a channel only valid manifests of the publisher count; the event author
+            // is whoever relayed it.
+            return match &ev.ev.body {
+                Body::Release { manifest } => match manifest.verify(&self.topic, &ch.publisher) {
+                    Ok(_) => !ch.seen.contains(&manifest.id()),
+                    Err(reason) => {
+                        tracing::warn!(reason = reason.as_str(), "release.rejected");
+                        false
+                    }
+                },
+                _ => false,
+            };
+        }
         match &ev.ev.body {
+            Body::Release { .. } => false,
             Body::Meta { .. } => self.created_by.is_none_or(|c| c == author),
             Body::FileRemoved { root_hash } => {
                 self.files.get(root_hash).is_none_or(|f| f.author == author)
@@ -122,6 +172,9 @@ impl Live {
             return;
         };
         self.lamport = self.lamport.max(ev.ev.lamport);
+        if let (Some(ch), Body::Release { manifest }) = (self.channel.as_mut(), &ev.ev.body) {
+            ch.seen.insert(manifest.id());
+        }
         match &ev.ev.body {
             Body::Meta { name, member_limit } => {
                 self.created_by.get_or_insert(author);
@@ -153,7 +206,7 @@ impl Live {
             Body::FileRemoved { root_hash } => {
                 self.files.remove(root_hash);
             }
-            Body::Chat { .. } | Body::Leave => {}
+            Body::Chat { .. } | Body::Leave | Body::Release { .. } => {}
         }
     }
 }
@@ -307,6 +360,7 @@ fn body_json(body: &Body) -> Value {
         }
         Body::Join { nickname } => json!({ "type": "Join", "nickname": nickname }),
         Body::Leave => json!({ "type": "Leave" }),
+        Body::Release { .. } => json!({ "type": "Release" }),
     }
 }
 
@@ -395,6 +449,12 @@ impl Rooms {
             if meta_changed {
                 self.save_record(secret);
             }
+            if let Body::Release { manifest } = &ev.ev.body {
+                if let Some(ch) = self.shared.lock().get(&secret.0).and_then(|l| l.channel.as_ref()) {
+                    let _ = ch.releases.send(manifest.clone());
+                }
+                return Some(key);
+            }
             self.shared
                 .bus
                 .emit(CoreEvent::RoomEvent(self.event_dto(secret, &key, &ev.ev)));
@@ -426,7 +486,8 @@ impl Rooms {
             let live = rooms
                 .get(&secret.0)
                 .ok_or_else(|| CoreError::NotFound("room".into()))?;
-            (live.lamport + 1, live.sender.clone())
+            // A relayed event may carry any Lamport time, u64::MAX included.
+            (live.lamport.saturating_add(1), live.sender.clone())
         };
         let ev = Unsigned {
             room: *secret.topic_id().as_bytes(),
@@ -578,11 +639,7 @@ impl Rooms {
     }
 
     fn catch_up_start(&self, secret: &RoomSecret) -> Option<EventKey> {
-        let lamport = self.shared.lock().get(&secret.0).map_or(0, |l| l.lamport);
-        (lamport > CATCH_UP_WINDOW).then(|| EventKey {
-            lamport: lamport - CATCH_UP_WINDOW,
-            id: [0; 32],
-        })
+        self.shared.lock().get(&secret.0).and_then(Live::catch_up_after)
     }
 
     async fn catch_up_from(&self, secret: &RoomSecret, peer: EndpointId) -> std::result::Result<(), PullError> {
@@ -998,12 +1055,175 @@ impl Rooms {
             if expired {
                 self.emit_presence(&secret);
             }
+            self.channel_tick(&secret).await;
             if publish {
                 if let Some(l) = self.shared.lock().get_mut(&secret.0) {
                     l.last_publish = Some(Instant::now());
                 }
                 self.spawn_publish(secret);
             }
+        }
+    }
+
+    // ---- update channels (specs/002-update-channel) -------------------------------------
+
+    /// Opens the room of a channel (`secret` = [`RoomSecret::channel_room`]). Does not wait
+    /// for the network: peers are looked up in the background and again every
+    /// [`CHANNEL_RESOLVE_EVERY`] while nobody is online. Stored manifests are not replayed
+    /// on the returned receiver: read them with [`Self::channel_manifests`].
+    pub(crate) async fn open_channel(
+        &self,
+        secret: RoomSecret,
+        publisher: PublisherPub,
+        extra: Vec<EndpointId>,
+    ) -> Result<mpsc::UnboundedReceiver<SignedManifest>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let rec = RoomRecord {
+            id: secret.0,
+            name: "channel".into(),
+            member_limit: MAX_MEMBERS,
+            created_by: None,
+            joined_at: now_secs(),
+            last_read: None,
+        };
+        {
+            if let Some(old) = self.shared.lock().remove(&secret.0)
+                && let Some(t) = old.task
+            {
+                t.abort();
+            }
+        }
+        let mut live = Live::new(secret, &rec);
+        live.channel = Some(ChannelLive {
+            publisher,
+            releases: tx,
+            last_resolve: None,
+            last_answer: None,
+            seen: HashSet::new(),
+        });
+        self.shared.lock().insert(secret.0, live);
+        let seen: HashSet<[u8; 32]> = self.channel_manifests(&secret).iter().map(SignedManifest::id).collect();
+        if let Some(ch) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.channel.as_mut()) {
+            ch.seen = seen;
+        }
+        self.subscribe(secret, Vec::new()).await?;
+        let this = self.clone_handle();
+        tokio::spawn(async move { this.channel_resolve(&secret, &extra).await });
+        Ok(rx)
+    }
+
+    /// Looks peers up (rendezvous, cache, `extra`), joins them on the topic and pulls the log.
+    /// Returns how many peers answered the pull.
+    pub(crate) async fn channel_resolve(&self, secret: &RoomSecret, extra: &[EndpointId]) -> usize {
+        if let Some(ch) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.channel.as_mut()) {
+            ch.last_resolve = Some(Instant::now());
+        }
+        let candidates = self.bootstrap_candidates(secret, extra).await;
+        let sender = self.shared.lock().get(&secret.0).and_then(|l| l.sender.clone());
+        if let Some(sender) = &sender
+            && !candidates.is_empty()
+        {
+            let _ = sender.join_peers(candidates.clone()).await;
+        }
+        let mut answered = 0;
+        for peer in candidates.into_iter().take(4) {
+            if self.catch_up_from(secret, peer).await.is_ok() {
+                self.remember_peer(secret, peer);
+                answered += 1;
+                if let Some(ch) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.channel.as_mut()) {
+                    ch.last_answer = Some(Instant::now());
+                }
+            }
+        }
+        self.send_presence(secret).await;
+        self.publish_rendezvous(secret).await;
+        answered
+    }
+
+    async fn channel_tick(&self, secret: &RoomSecret) {
+        let due = {
+            let rooms = self.shared.lock();
+            let Some(live) = rooms.get(&secret.0) else { return };
+            let Some(ch) = &live.channel else { return };
+            live.online().is_empty()
+                && ch.last_resolve.is_none_or(|t| t.elapsed() >= CHANNEL_RESOLVE_EVERY)
+        };
+        if due {
+            if let Some(ch) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.channel.as_mut()) {
+                ch.last_resolve = Some(Instant::now());
+            }
+            let this = self.clone_handle();
+            let secret = *secret;
+            tokio::spawn(async move { this.channel_resolve(&secret, &[]).await });
+        }
+    }
+
+    /// When a member last answered a pull of the channel log.
+    pub(crate) fn channel_last_answer(&self, secret: &RoomSecret) -> Option<Instant> {
+        self.shared.lock().get(&secret.0)?.channel.as_ref()?.last_answer
+    }
+
+    /// Valid manifests of the channel log, in log order.
+    pub(crate) fn channel_manifests(&self, secret: &RoomSecret) -> Vec<SignedManifest> {
+        let (topic, publisher) = {
+            let rooms = self.shared.lock();
+            let Some(live) = rooms.get(&secret.0) else { return Vec::new() };
+            let Some(ch) = &live.channel else { return Vec::new() };
+            (live.topic, ch.publisher)
+        };
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .shared
+                .db
+                .room_events_after::<SignedEvent>(&secret.0, after, 1000)
+                .unwrap_or_default();
+            if page.is_empty() {
+                break;
+            }
+            for (key, signed) in &page {
+                after = Some(*key);
+                if let Some(ev) = signed.verify(&topic)
+                    && let Body::Release { manifest } = ev.ev.body
+                    && manifest.verify(&topic, &publisher).is_ok()
+                {
+                    out.push(manifest);
+                }
+            }
+        }
+        out
+    }
+
+    /// Publishes a manifest (the caller signed it with the publisher key).
+    pub(crate) async fn publish_release(&self, secret: &RoomSecret, manifest: SignedManifest) -> Result<()> {
+        self.publish_event(secret, Body::Release { manifest }).await.map(|_| ())
+    }
+
+    /// Test hook: broadcasts a `Release` event with any manifest and Lamport time, without
+    /// checking it locally (forgeries, relays of old manifests).
+    pub(crate) async fn debug_broadcast_release(&self, secret: &RoomSecret, manifest: SignedManifest, lamport: u64) {
+        let ev = Unsigned {
+            room: *secret.topic_id().as_bytes(),
+            author: *self.shared.me.as_bytes(),
+            lamport,
+            wall_time: now_secs(),
+            body: Body::Release { manifest },
+        };
+        let signed = SignedEvent::create(&self.shared.key, &ev);
+        let sender = self.shared.lock().get(&secret.0).and_then(|l| l.sender.clone());
+        if let Some(sender) = sender {
+            let _ = sender.broadcast(seal_msg(secret, &RoomMsg::Event(signed))).await;
+        }
+    }
+
+    /// Leaves the topic of a channel; its log stays in the database.
+    pub(crate) fn close_channel(&self, secret: &RoomSecret) {
+        let live = self.shared.lock().remove(&secret.0);
+        if let Some(mut l) = live
+            && let Some(t) = l.task.take()
+        {
+            t.abort();
         }
     }
 
@@ -1218,5 +1438,124 @@ mod tests {
         live.apply(&own_remove);
         assert!(live.files.is_empty());
         assert_eq!(live.lamport, 5);
+    }
+
+    fn channel_live(publisher: PublisherPub) -> (Live, mpsc::UnboundedReceiver<SignedManifest>) {
+        let secret = RoomSecret([4; 16]).channel_room();
+        let rec = RoomRecord {
+            id: secret.0,
+            name: "channel".into(),
+            member_limit: MAX_MEMBERS,
+            created_by: None,
+            joined_at: 0,
+            last_read: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut live = Live::new(secret, &rec);
+        live.channel = Some(ChannelLive {
+            publisher,
+            releases: tx,
+            last_resolve: None,
+            last_answer: None,
+            seen: HashSet::new(),
+        });
+        (live, rx)
+    }
+
+    fn event(topic: [u8; 32], k: &SecretKey, lamport: u64, body: Body) -> RoomEvent {
+        SignedEvent::create(
+            k,
+            &Unsigned {
+                room: topic,
+                author: *k.public().as_bytes(),
+                lamport,
+                wall_time: 1,
+                body,
+            },
+        )
+        .verify(&topic)
+        .unwrap()
+    }
+
+    fn manifest(topic: [u8; 32], key: &PublisherSecret) -> SignedManifest {
+        use crate::channel::manifest::ManifestV1;
+        SignedManifest::sign(
+            key,
+            &ManifestV1 {
+                channel: topic,
+                version: "1.0.0".into(),
+                build_id: String::new(),
+                file_name: "a.zip".into(),
+                size: 1,
+                blake3: [0; 32],
+                collection_root: [0; 32],
+                notes: String::new(),
+                published_at: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn channel_accepts_only_releases_of_the_publisher() {
+        use crate::channel::manifest::PublisherSecret;
+        let publisher = PublisherSecret::generate();
+        let (live, _rx) = channel_live(publisher.public());
+        let topic = live.topic;
+        let relay = SecretKey::from_bytes(&[5; 32]);
+        let good = event(topic, &relay, 1, Body::Release { manifest: manifest(topic, &publisher) });
+        assert!(live.admits(&good), "any node may relay a valid manifest");
+        let forged = event(
+            topic,
+            &relay,
+            2,
+            Body::Release { manifest: manifest(topic, &PublisherSecret::generate()) },
+        );
+        assert!(!live.admits(&forged));
+        let foreign_channel = event(topic, &relay, 3, Body::Release { manifest: manifest([8; 32], &publisher) });
+        assert!(!live.admits(&foreign_channel));
+        for body in [
+            Body::Chat { text: "hi".into() },
+            Body::Meta { name: "x".into(), member_limit: 5 },
+            Body::Join { nickname: "n".into() },
+            Body::FileShared {
+                root_hash: [1; 32],
+                name: "f".into(),
+                size: 1,
+                file_count: 1,
+                invite: "qbl1x".into(),
+            },
+            Body::Leave,
+        ] {
+            assert!(!live.admits(&event(topic, &relay, 4, body)));
+        }
+    }
+
+    #[test]
+    fn rooms_reject_releases() {
+        use crate::channel::manifest::PublisherSecret;
+        let secret = RoomSecret([3; 16]);
+        let rec = RoomRecord {
+            id: secret.0,
+            name: "r".into(),
+            member_limit: 20,
+            created_by: None,
+            joined_at: 0,
+            last_read: None,
+        };
+        let live = Live::new(secret, &rec);
+        let topic = live.topic;
+        let k = SecretKey::from_bytes(&[1; 32]);
+        let ev = event(topic, &k, 1, Body::Release { manifest: manifest(topic, &PublisherSecret::generate()) });
+        assert!(!live.admits(&ev));
+    }
+
+    #[test]
+    fn channel_catch_up_always_pulls_everything() {
+        use crate::channel::manifest::PublisherSecret;
+        let (mut live, _rx) = channel_live(PublisherSecret::generate().public());
+        live.lamport = u64::MAX / 2;
+        assert_eq!(live.catch_up_after(), None);
+        live.channel = None;
+        assert!(live.catch_up_after().is_some(), "rooms keep the window");
     }
 }

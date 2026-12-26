@@ -13,6 +13,8 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub const MIN_MEMBERS: u8 = 2;
 pub const MAX_MEMBERS: u8 = 50;
 pub const DEFAULT_MEMBERS: u8 = 20;
+/// Maximum payload of a channel manifest.
+pub const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Body {
@@ -38,6 +40,11 @@ pub enum Body {
         nickname: String,
     },
     Leave,
+    /// Update channel only: a manifest signed by the publisher (specs/002-update-channel).
+    /// Appended last so that the postcard indices of the room variants do not change.
+    Release {
+        manifest: crate::channel::manifest::SignedManifest,
+    },
 }
 
 impl Body {
@@ -57,6 +64,9 @@ impl Body {
             }
             Body::Join { nickname } => nickname.chars().count() <= 64,
             Body::FileRemoved { .. } | Body::Leave => true,
+            Body::Release { manifest } => {
+                manifest.payload.len() <= MAX_MANIFEST_BYTES && manifest.signature.len() == 64
+            }
         }
     }
 }

@@ -12,6 +12,7 @@ const GROUP: usize = 6;
 const CTX_KEY: &str = "qbl room key v1";
 const CTX_TOPIC: &str = "qbl room topic v1";
 const CTX_RENDEZVOUS: &str = "qbl room rendezvous v1";
+const CTX_CHANNEL: &str = "qbl channel v1 secret";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RoomSecret(pub [u8; 16]);
@@ -86,6 +87,16 @@ impl RoomSecret {
         blake3::derive_key(CTX_RENDEZVOUS, &self.0)
     }
 
+    /// Secret of the room that carries an update channel with this ID. Topic, keys and
+    /// rendezvous of a channel are derived from it, so they never meet the room with the
+    /// same ID (specs/002-update-channel/data-model.md).
+    pub fn channel_room(&self) -> Self {
+        let full = blake3::derive_key(CTX_CHANNEL, &self.0);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&full[..16]);
+        Self(out)
+    }
+
     /// Rendezvous record of the room: signed with [`Self::rendezvous_seed`], sealed with
     /// [`Self::room_key`].
     pub(crate) fn spot(&self) -> crate::rendezvous::Spot {
@@ -122,6 +133,17 @@ mod tests {
         for bad in ["", "qbl-", "qbl-abc", "hello world", "qbl-0000000000000000000000000000"] {
             assert!(matches!(RoomSecret::parse(bad), Err(CoreError::RoomNotFound)), "{bad}");
         }
+    }
+
+    #[test]
+    fn channel_room_differs_from_the_room() {
+        let s = RoomSecret([7; 16]);
+        let c = s.channel_room();
+        assert_eq!(c, s.channel_room());
+        assert_ne!(c, s);
+        assert_ne!(c.topic_id(), s.topic_id());
+        assert_ne!(c.room_key(), s.room_key());
+        assert_ne!(c.rendezvous_seed(), s.rendezvous_seed());
     }
 
     #[test]

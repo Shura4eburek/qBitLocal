@@ -52,6 +52,24 @@ impl Spot {
     }
 }
 
+/// HTTPS client with the compiled-in Mozilla roots: a plain binary in Termux has no JVM
+/// for `rustls-platform-verifier`, the default of reqwest on Android.
+#[cfg(target_os = "android")]
+fn android_http_client() -> std::result::Result<reqwest::Client, String> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .timeout(TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 /// In-memory rendezvous for tests: clone it into every node of a test.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryRendezvous(Arc<Mutex<HashMap<[u8; 32], String>>>);
@@ -72,6 +90,16 @@ impl Rendezvous {
             b.dht(|c| c);
         }
         b.relay_request_timeout(TIMEOUT);
+        #[cfg(target_os = "android")]
+        match android_http_client() {
+            Ok(client) => {
+                b.reqwest_client(client);
+            }
+            Err(e) => {
+                tracing::warn!("rendezvous disabled: {e}");
+                return None;
+            }
+        }
         match b.build() {
             Ok(client) => Some(Self::Pkarr(client)),
             Err(e) => {

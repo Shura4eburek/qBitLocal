@@ -2,6 +2,7 @@
 name = "qbl-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 iroh.workspace = true
@@ -16,6 +17,7 @@ tracing.workspace = true
 pkarr = "9.0.0"
 redb = "5.0.1"
 blake3 = "1.8.9"
+semver = { version = "1", features = ["serde"] }
 chacha20poly1305 = "0.11.0"
 ed25519-dalek = "3.0.0"
 data-encoding = "2.11.1"
@@ -26,6 +28,13 @@ dirs = "7.0.0"
 postcard = { version = "1.2.0", features = ["use-std"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 fs4 = "0.13"
+
+# Android (Termux): HTTPS of the pkarr rendezvous with compiled-in roots instead of
+# rustls-platform-verifier, which needs a JVM (specs/002-update-channel/research.md R10).
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3.27.0"

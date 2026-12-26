@@ -3,6 +3,7 @@
 //! [`Node`] is the facade used by the Tauri layer: it owns identity, settings, the
 //! persistent state, the blob stores and the network stack.
 
+pub mod channel;
 pub mod download;
 pub mod error;
 pub mod events;
@@ -27,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iroh::address_lookup::MemoryLookup;
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::{Endpoint, EndpointAddr};
 use iroh_blobs::store::fs::FsStore;
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -38,6 +39,7 @@ use tokio_util::task::TaskTracker;
 pub use error::{CoreError, Result};
 pub use events::{CoreEvent, PeerInfo, ProgressItem, TransferKind};
 pub use net::{NetStatus, RelayChoice};
+pub use iroh::EndpointId;
 pub use rendezvous::MemoryRendezvous;
 pub use settings::Settings;
 
@@ -146,6 +148,8 @@ pub(crate) struct Inner {
     pub paused_all: Mutex<Option<Vec<PausedEntry>>>,
     /// Rendezvous records of rooms and shares; `None` without network (tests).
     pub rendezvous: Option<Arc<rendezvous::Rendezvous>>,
+    /// Collection roots of update channel releases: `Stopped` is ignored for them.
+    pub channel_roots: Mutex<std::collections::HashSet<[u8; 32]>>,
 }
 
 impl Inner {
@@ -177,6 +181,20 @@ impl Inner {
                 .idle_override
                 .unwrap_or(Duration::from_secs(u64::from(s.idle_disconnect_min.max(1)) * 60)),
         });
+    }
+
+    pub(crate) fn is_channel_root(&self, root: &[u8; 32]) -> bool {
+        self.channel_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(root)
+    }
+
+    pub(crate) fn add_channel_root(&self, root: [u8; 32]) {
+        self.channel_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(root);
     }
 
     pub(crate) fn nickname(&self) -> String {
@@ -363,7 +381,9 @@ impl Node {
         let backend: Arc<dyn room::sync::SyncBackend> = rooms.shared.clone();
         let _ = sync_backend.0.set(backend);
 
+        let channel_roots = Mutex::new(channel::stored_roots(&db));
         let inner = Arc::new(Inner {
+            channel_roots,
             data_dir,
             config_dir,
             identity: RwLock::new(identity),

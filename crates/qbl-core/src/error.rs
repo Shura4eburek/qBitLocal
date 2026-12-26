@@ -4,6 +4,8 @@
 pub enum CoreError {
     #[error("invalid invite: {0}")]
     InvalidInvite(String),
+    #[error("invalid key: {0}")]
+    InvalidKey(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("not enough disk space: need {needed} bytes, available {available}")]
@@ -26,6 +28,7 @@ impl CoreError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidInvite(_) => "InvalidInvite",
+            Self::InvalidKey(_) => "InvalidKey",
             Self::NotFound(_) => "NotFound",
             Self::DiskFull { .. } => "DiskFull",
             Self::RoomFull => "RoomFull",

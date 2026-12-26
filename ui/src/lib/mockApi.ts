@@ -1602,6 +1602,12 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     case 'app_pending_invite':
       return null as T;
 
+    case 'update_check':
+      return null as T;
+
+    case 'update_install':
+      return undefined as T;
+
     case 'app_restart_required':
       return (mockSettings.relay_url !== bootRelayUrl || mockSettings.use_dht !== bootUseDht) as T;
 

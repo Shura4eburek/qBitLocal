@@ -315,6 +315,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let paths = app.path();
             let data_dir = with_profile(paths.app_data_dir()?, profile.as_deref());
@@ -363,6 +364,8 @@ fn main() {
             commands::app_pending_invite,
             commands::app_restart_required,
             commands::app_restart,
+            commands::update_check,
+            commands::update_install,
             commands::share_create,
             commands::share_cancel_create,
             commands::share_list,

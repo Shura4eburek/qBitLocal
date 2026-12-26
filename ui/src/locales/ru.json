@@ -356,7 +356,16 @@
       "versionLabel": "Версия",
       "endpointIdLabel": "EndpointId",
       "endpointIdHint": "Уникальный публичный идентификатор вашего узла в P2P-сети.",
-      "endpointIdCopied": "EndpointId скопирован"
+      "endpointIdCopied": "EndpointId скопирован",
+      "updateLabel": "Обновления",
+      "updateHint": "Новые версии приходят из релизов на GitHub и проверяются подписью.",
+      "updateCheck": "Проверить",
+      "updateChecking": "Проверка…",
+      "updateCurrent": "Установлена последняя версия",
+      "updateAvailable": "Доступна версия {version}",
+      "updateInstall": "Обновить",
+      "updateInstalling": "Загрузка {percent}%",
+      "updateFailed": "Не удалось проверить обновления"
     },
     "errors": {
       "nicknameEmpty": "Введите ник (от 1 до 32 символов).",

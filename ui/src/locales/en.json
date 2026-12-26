@@ -356,7 +356,16 @@
       "versionLabel": "Version",
       "endpointIdLabel": "EndpointId",
       "endpointIdHint": "Unique public identifier of your node in the P2P network.",
-      "endpointIdCopied": "EndpointId copied"
+      "endpointIdCopied": "EndpointId copied",
+      "updateLabel": "Updates",
+      "updateHint": "New versions come from GitHub releases and are verified by signature.",
+      "updateCheck": "Check",
+      "updateChecking": "Checking…",
+      "updateCurrent": "You have the latest version",
+      "updateAvailable": "Version {version} is available",
+      "updateInstall": "Update",
+      "updateInstalling": "Downloading {percent}%",
+      "updateFailed": "Could not check for updates"
     },
     "errors": {
       "nicknameEmpty": "Enter a nickname (1 to 32 characters).",

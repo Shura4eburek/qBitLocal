@@ -19,7 +19,7 @@
     Sun,
   } from 'lucide-svelte';
   import { Badge, Button, Card, Input, Toggle, toast } from '$lib/ui';
-  import { isTauri, type LanguageCode, type ThemeMode } from '$lib/api';
+  import { api, events, isTauri, type LanguageCode, type ThemeMode, type UpdateInfo } from '$lib/api';
   import { copyTextToClipboard, pickTargetDirectory } from '$lib/dialogs';
   import { notifyError } from '$lib/errors';
   import { t } from '$lib/i18n';
@@ -57,6 +57,10 @@
   let fieldErrors = $state<Partial<Record<SettingsFieldKey, string>>>({});
   let saving = $state(false);
   let restarting = $state(false);
+  let update = $state<UpdateInfo | null>(null);
+  let updateChecked = $state(false);
+  let updateChecking = $state(false);
+  let updatePercent = $state<number | null>(null);
   let appVersion = $state('0.1.0');
   let copiedEndpoint = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -78,6 +82,7 @@
       void initIdentityStore();
     }
     void refreshRestartRequired();
+    if (isTauri()) void checkUpdate(false);
 
     if (isTauri()) {
       void getVersion()
@@ -249,6 +254,34 @@
       }
     } finally {
       saving = false;
+    }
+  }
+
+  async function checkUpdate(manual: boolean) {
+    updateChecking = true;
+    try {
+      update = await api.updateCheck();
+      updateChecked = true;
+    } catch (err) {
+      if (manual) toast.error(t('settings.about.updateFailed'));
+      else console.warn('update check failed', err);
+    } finally {
+      updateChecking = false;
+    }
+  }
+
+  async function installUpdate() {
+    updatePercent = 0;
+    const unlisten = await events.onUpdateProgress(([done, total]) => {
+      updatePercent = total ? Math.min(100, Math.floor((done / total) * 100)) : null;
+    });
+    try {
+      await api.updateInstall();
+    } catch (err) {
+      notifyError(err);
+      updatePercent = null;
+    } finally {
+      unlisten();
     }
   }
 
@@ -660,6 +693,47 @@
               <Badge variant="neutral" size="md" class="mono tabular-nums">
                 {t('settings.about.versionLabel')} {appVersion}
               </Badge>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="about-version-row">
+              <div class="about-meta">
+                <span class="field-label">{t('settings.about.updateLabel')}</span>
+                <span class="field-hint">
+                  {#if update}
+                    {t('settings.about.updateAvailable', { version: update.version })}
+                  {:else if updateChecked}
+                    {t('settings.about.updateCurrent')}
+                  {:else}
+                    {t('settings.about.updateHint')}
+                  {/if}
+                </span>
+              </div>
+              {#if update}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={updatePercent !== null}
+                  onclick={installUpdate}
+                >
+                  <Download size={14} />
+                  {updatePercent !== null
+                    ? t('settings.about.updateInstalling', { percent: updatePercent })
+                    : t('settings.about.updateInstall')}
+                </Button>
+              {:else}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={updateChecking}
+                  disabled={!isTauri()}
+                  onclick={() => checkUpdate(true)}
+                >
+                  <RefreshCw size={14} />
+                  {updateChecking ? t('settings.about.updateChecking') : t('settings.about.updateCheck')}
+                </Button>
+              {/if}
             </div>
 
             <div class="divider"></div>

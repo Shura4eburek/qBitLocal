@@ -71,6 +71,11 @@ export interface DownloadDto {
   queuePos?: number | null;
 }
 
+export interface UpdateInfo {
+  version: string;
+  notes?: string | null;
+}
+
 export interface FileEntry {
   path: string;
   size: number;
@@ -409,6 +414,16 @@ export const api = {
   appRestart(): Promise<void> {
     return callCommand<void>('app_restart');
   },
+
+  /** Latest GitHub release if it is newer than this build, else `null`. */
+  updateCheck(): Promise<UpdateInfo | null> {
+    return callCommand<UpdateInfo | null>('update_check');
+  },
+
+  /** Downloads and runs the signed installer; the app closes and restarts. */
+  updateInstall(): Promise<void> {
+    return callCommand<void>('update_install');
+  },
 };
 
 /* ==========================================================================
@@ -442,5 +457,10 @@ export const events = {
 
   onNetStatus(handler: (status: NetStatus) => void): Promise<UnlistenFn> {
     return subscribeEvent<NetStatus>('net://status', handler);
+  },
+
+  /** `[downloaded, total]` bytes of the update installer; `total` may be null. */
+  onUpdateProgress(handler: (progress: [number, number | null]) => void): Promise<UnlistenFn> {
+    return subscribeEvent<[number, number | null]>('update://progress', handler);
   },
 };

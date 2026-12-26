@@ -306,3 +306,44 @@ pub fn room_presence(state: State<'_, AppState>, id: String) -> CmdResult<Vec<On
 pub fn room_mark_read(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     Ok(state.node.room_mark_read(&id)?)
 }
+
+/// A newer release on GitHub (`latest.json` of the latest release, signed by the updater key).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub version: String,
+    pub notes: Option<String>,
+}
+
+async fn find_update(app: &AppHandle) -> CmdResult<Option<tauri_plugin_updater::Update>> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(AppError::internal)?;
+    updater.check().await.map_err(AppError::internal)
+}
+
+/// Checks the latest GitHub release; `None` when this version is current.
+#[tauri::command]
+pub async fn update_check(app: AppHandle) -> CmdResult<Option<UpdateInfo>> {
+    Ok(find_update(&app).await?.map(|u| UpdateInfo { version: u.version.clone(), notes: u.body.clone() }))
+}
+
+/// Downloads the signed installer (progress in `update://progress` as `[done, total]`),
+/// runs it and restarts. On Windows the installer closes the app itself.
+#[tauri::command]
+pub async fn update_install(app: AppHandle) -> CmdResult<()> {
+    use tauri::Emitter;
+    let Some(update) = find_update(&app).await? else { return Ok(()) };
+    let mut done: u64 = 0;
+    let progress = app.clone();
+    update
+        .download_and_install(
+            move |chunk, total| {
+                done += chunk as u64;
+                let _ = progress.emit("update://progress", (done, total));
+            },
+            || {},
+        )
+        .await
+        .map_err(AppError::internal)?;
+    app.restart();
+}

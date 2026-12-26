@@ -1,4 +1,11 @@
-# qBitLocal
+<h1 align="center">qBitLocal</h1>
+
+<p align="center">
+  <a href="https://github.com/Shura4eburek/qBitLocal/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Shura4eburek/qBitLocal?label=%D1%80%D0%B5%D0%BB%D0%B8%D0%B7"></a>
+  <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6">
+  <img alt="Rust + Tauri 2" src="https://img.shields.io/badge/Rust-Tauri%202-orange">
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
+</p>
 
 Прямая передача больших файлов между компьютерами и постоянные комнаты для обмена файлами — без торрент-трекеров, облаков и регистрации. Windows 10/11, один установщик, никаких сторонних программ.
 
@@ -10,7 +17,13 @@
 
 ## Установка
 
-Скачайте `qBitLocal_0.1.0_x64-setup.exe` и запустите. Установка — в профиль пользователя, права администратора не нужны. WebView2 есть в Windows 10/11; если нет — установщик скачает его сам.
+Скачайте `qBitLocal_<версия>_x64-setup.exe` со страницы [последнего релиза](https://github.com/Shura4eburek/qBitLocal/releases/latest) и запустите. Установка — в профиль пользователя, права администратора не нужны. WebView2 есть в Windows 10/11; если нет — установщик скачает его сам.
+
+## Обновления
+
+Приложение само проверяет [релизы](https://github.com/Shura4eburek/qBitLocal/releases) при открытии настроек: «Настройки → О программе → Обновления». Установщик скачивается с GitHub, его подпись сверяется с ключом, встроенным в приложение, — подменённый файл не установится. Обновление ставится только по кнопке, приложение перезапустится само.
+
+Версии до 0.2.0 обновлений не умеют — их нужно один раз обновить вручную.
 
 ## Как передать файл
 
@@ -63,7 +76,7 @@
 
 ## Сборка из исходников
 
-Нужны Rust ≥ 1.80, Node 22.
+Нужны Rust ≥ 1.85 (edition 2024), Node 22.
 
 ```powershell
 npm install

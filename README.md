@@ -21,6 +21,7 @@
 
 ## Скриншоты
 
+<p align="center"><img src="docs/promo/explode.jpg" alt="Окно, разобранное на слои" width="900"></p>
 <p align="center"><img src="docs/promo/stack.jpg" alt="Раздачи, рой и комнаты" width="900"></p>
 <p align="center"><img src="docs/promo/duo.jpg" alt="Тёмная и светлая тема" width="900"></p>
 
@@ -30,7 +31,7 @@
 | **Настройки** | **Светлая тема** |
 | <img src="docs/screenshots/settings.png" alt="Настройки"> | <img src="docs/screenshots/transfers-light.png" alt="Светлая тема"> |
 
-<sub>Скриншоты сделаны на демонстрационных данных. Промо-кадры собираются из них страницей <a href="docs/promo/scene.html">docs/promo/scene.html</a> (сцены <code>#hero</code>, <code>#stack</code>, <code>#duo</code>, окно 1600×900).</sub>
+<sub>Скриншоты сделаны на демонстрационных данных. Промо-кадры собираются из них страницей <a href="docs/promo/scene.html">docs/promo/scene.html</a> (сцены <code>#hero</code>, <code>#explode</code>, <code>#stack</code>, <code>#duo</code>, окно 1600×900).</sub>
 
 ## Установка
 

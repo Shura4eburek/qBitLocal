@@ -86,6 +86,24 @@
   #duo .title h2 { font-size: 50px; font-weight: 800; letter-spacing: -.03em; }
   #duo .title p { margin-top: 10px; font-size: 22px; color: #a9adcf; font-weight: 500; }
 
+
+  /* Scene 4: explode — one window pulled apart into floating layers */
+  #explode .stage { perspective: 2400px; perspective-origin: 50% 25%; }
+  #explode .group { left: 680px; top: 350px; margin: -400px 0 0 -640px;
+    transform: rotateX(50deg) rotateZ(-30deg) scale(.5); }
+  .base { position: absolute; inset: 0; border-radius: 18px; overflow: hidden;
+    background: #0d0f17; box-shadow: 0 0 0 1px rgba(255,255,255,.08), 0 60px 120px -30px rgba(0,0,0,.8), 0 0 140px rgba(90,80,255,.25); }
+  .base img { width: 100%; height: 100%; opacity: .22; filter: blur(1px) saturate(.6); }
+  .cut { position: absolute; border-radius: 12px; background-repeat: no-repeat; background-size: 1280px 800px;
+    box-shadow: 0 0 0 1px rgba(255,255,255,.12), 0 30px 50px -18px rgba(0,0,0,.85), 0 0 40px rgba(110,100,255,.18); }
+  .cut::after { content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+    background: linear-gradient(120deg, rgba(255,255,255,.12), transparent 40%); }
+  .pin { position: absolute; width: 2px; background: linear-gradient(to top, rgba(140,130,255,.0), rgba(140,130,255,.55));
+    transform-origin: bottom; }
+  #explode .title { position: absolute; left: 0; right: 0; bottom: 64px; text-align: center; z-index: 5; }
+  #explode .title h2 { font-size: 54px; font-weight: 800; letter-spacing: -.03em; }
+  #explode .title p { margin-top: 10px; font-size: 22px; color: #a9adcf; font-weight: 500; }
+
   /* Floor reflection under panels */
   .reflect { -webkit-box-reflect: below 18px linear-gradient(transparent 70%, rgba(255,255,255,.10)); }
 </style>
@@ -126,6 +144,29 @@
     <div class="group g2"><div class="card reflect"><img src="../screenshots/transfers-light.png"></div></div>
   </div>
   <div class="title"><h2>Тёмная и светлая тема</h2><p>Русский и английский интерфейс · автозапуск в трей · свой relay</p></div>
+  <div class="noise"></div>
+</section>
+
+<section class="scene" id="explode">
+  <div class="bg"></div><div class="grid"></div>
+  <div class="stage"><div class="group">
+    <div class="base"><img src="../screenshots/transfers.png"></div>
+    <div class="cut" style="left:0px;top:0px;width:224px;height:200px;background-image:url(../screenshots/transfers.png);background-position:-0px -0px;transform:translateZ(50px)"></div>
+    <div class="cut" style="left:224px;top:0px;width:1056px;height:68px;background-image:url(../screenshots/transfers.png);background-position:-224px -0px;transform:translateZ(60px)"></div>
+    <div class="cut" style="left:1082px;top:106px;width:114px;height:35px;background-image:url(../screenshots/transfers.png);background-position:-1142px -16px;transform:translateZ(120px)"></div>
+    <div class="cut" style="left:12px;top:727px;width:199px;height:56px;background-image:url(../screenshots/transfers.png);background-position:-12px -727px;transform:translateZ(110px)"></div>
+    <div class="cut" style="left:248px;top:89px;width:1008px;height:78px;background-image:url(../screenshots/transfers.png);background-position:-248px -89px;transform:translateZ(90px)"></div>
+    <div class="cut" style="left:248px;top:178px;width:1008px;height:78px;background-image:url(../screenshots/transfers.png);background-position:-248px -178px;transform:translateZ(90px)"></div>
+    <div class="cut" style="left:248px;top:267px;width:1008px;height:78px;background-image:url(../screenshots/transfers.png);background-position:-248px -267px;transform:translateZ(90px)"></div>
+    <div class="cut" style="left:248px;top:356px;width:1008px;height:78px;background-image:url(../screenshots/transfers.png);background-position:-248px -356px;transform:translateZ(90px)"></div>
+    <div class="cut" style="left:248px;top:445px;width:1008px;height:78px;background-image:url(../screenshots/transfers.png);background-position:-248px -445px;transform:translateZ(90px)"></div>
+    <div class="cut" style="left:248px;top:534px;width:1008px;height:78px;background-image:url(../screenshots/transfers.png);background-position:-248px -534px;transform:translateZ(90px)"></div>
+    <div class="cut" style="left:498px;top:973px;width:1008px;height:240px;background-image:url(../screenshots/share-detail.png);background-position:-248px -273px;transform:translateZ(180px)"></div>
+    <div class="cut" style="left:-82px;top:974px;width:271px;height:58px;background-image:url(../screenshots/room.png);background-position:-248px -94px;transform:translateZ(140px)"></div>
+    <div class="cut" style="left:7px;top:1120px;width:375px;height:58px;background-image:url(../screenshots/room.png);background-position:-647px -160px;transform:translateZ(190px)"></div>
+    <div class="cut" style="left:-112px;top:1277px;width:298px;height:58px;background-image:url(../screenshots/room.png);background-position:-248px -227px;transform:translateZ(240px)"></div>
+  </div></div>
+  <div class="title"><h2>Всё про передачу — на одном экране</h2><p>Скорость, участники, тип соединения и чат комнаты</p></div>
   <div class="noise"></div>
 </section>
 

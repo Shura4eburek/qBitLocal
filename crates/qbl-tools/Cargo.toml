@@ -1,0 +1,31 @@
+[package]
+name = "qbl-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless seed node and publisher CLI for qBitLocal update channels"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "qbl-publish"
+path = "src/publish.rs"
+
+[[bin]]
+name = "qbl-seed"
+path = "src/seed.rs"
+
+[dependencies]
+qbl-core.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = "3.27.0"

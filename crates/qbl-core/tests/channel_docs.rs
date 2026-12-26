@@ -251,3 +251,84 @@ async fn offline_publisher_seed_serves_and_restart_keeps() {
     c.shutdown().await;
     s.shutdown().await;
 }
+
+/// Empty document, resuming a pending document with the same seq/content, keeping a
+/// provided file served when a document with the same hash is updated, and rejecting a
+/// corrupted local TryReference blob for a pending document header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_doc_pending_resume_shared_file_and_corrupted_local_blob() {
+    let w = World::new();
+    let p = w.node("publisher").await;
+    let c = w.node("client").await;
+    let pub_ch = w.open(&p, ChannelRole::Publisher, &[]).await;
+    let client = w.open(&c, ChannelRole::Client, &[&p]).await;
+    wait_until(TIMEOUT, || async { client.sources() >= 1 && pub_ch.sources() >= 1 }).await;
+
+    // Empty document arrives without needing any bytes from the network.
+    let out = pub_ch.publish_doc(&w.key, "empty", Vec::new(), None).await.unwrap();
+    assert_eq!(out.seq, 1);
+    wait_doc(&client, "empty", b"").await;
+
+    // A provided file with the same hash stays served after the document is replaced.
+    let pdir = w.tmp.path().join("pub-files");
+    std::fs::create_dir_all(&pdir).unwrap();
+    let shared_bytes = vec![7u8; 4096];
+    let shared_hash = qbl_core::channel::Hash::new(&shared_bytes);
+    std::fs::write(pdir.join("shared.bin"), &shared_bytes).unwrap();
+    pub_ch.provide_all(&pdir).await.unwrap();
+    pub_ch.publish_doc(&w.key, "same", shared_bytes.clone(), None).await.unwrap();
+    wait_doc(&client, "same", &shared_bytes).await;
+    pub_ch.publish_doc(&w.key, "same", b"updated".to_vec(), None).await.unwrap();
+    wait_doc(&client, "same", b"updated").await;
+    assert!(
+        client.debug_fetch_from(shared_hash, p.endpoint_id()).await,
+        "file serving must survive document update"
+    );
+
+    // Pending document header resumed via publish_doc with the same seq and content.
+    let pending_bytes = b"pending-body".to_vec();
+    let pending_header = DocV1 {
+        channel: client.topic(),
+        kind: "resumed".into(),
+        seq: 1,
+        size: pending_bytes.len() as u64,
+        blake3: *blake3::hash(&pending_bytes).as_bytes(),
+    };
+    pub_ch
+        .debug_broadcast_doc("resumed", SignedDoc::sign(&w.key, &pending_header), 50)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(client.document("resumed"), None);
+    let resumed = client
+        .publish_doc(&w.key, "resumed", pending_bytes.clone(), Some(1))
+        .await
+        .unwrap();
+    assert!(!resumed.published);
+    assert_eq!(client.document("resumed").as_deref(), Some(&pending_bytes[..]));
+
+    // Corrupted TryReference file of the same size in client's store is not accepted.
+    let cdir = w.tmp.path().join("client-files");
+    std::fs::create_dir_all(&cdir).unwrap();
+    let orig = vec![0x33u8; 64 * 1024];
+    std::fs::write(cdir.join("tamper.bin"), &orig).unwrap();
+    client.provide_all(&cdir).await.unwrap();
+    std::fs::write(cdir.join("tamper.bin"), vec![0xeeu8; 64 * 1024]).unwrap();
+    let tamper_header = DocV1 {
+        channel: client.topic(),
+        kind: "tamper".into(),
+        seq: 1,
+        size: orig.len() as u64,
+        blake3: *blake3::hash(&orig).as_bytes(),
+    };
+    let mut events = client.subscribe();
+    while events.try_recv().is_ok() {}
+    pub_ch
+        .debug_broadcast_doc("tamper", SignedDoc::sign(&w.key, &tamper_header), 60)
+        .await;
+    assert_eq!(next_doc_event(&mut events, Duration::from_secs(3)).await, None);
+    assert_eq!(client.document("tamper"), None);
+
+    for n in [&c, &p] {
+        n.shutdown().await;
+    }
+}

@@ -355,7 +355,14 @@ async fn doc(
             ),
         });
     }
-    let content = std::fs::read(file)?;
+    let content = {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        std::fs::File::open(file)?
+            .take(MAX + 1)
+            .read_to_end(&mut buf)?;
+        buf
+    };
     if content.len() as u64 > MAX {
         let size = content.len() as u64;
         return Err(Failure {
@@ -369,8 +376,6 @@ async fn doc(
     let ch = open(common, channel, &key).await?;
     let result = async {
         let answered = ch.refresh(Duration::from_secs(30)).await.is_ok();
-        // Headers pulled by the refresh reach the channel through its queue.
-        tokio::time::sleep(Duration::from_millis(500)).await;
         if !answered && seq.is_none() && ch.document_seq(kind).is_none() && !ch.published_doc_seq(kind).await {
             return Err(Failure::usage(
                 "nobody of the channel answered and this PC has not published this kind: give --seq",

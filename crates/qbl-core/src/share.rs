@@ -139,6 +139,21 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileStamp>) -> Result<()> {
     Ok(())
 }
 
+/// `Err(reason)` if a channel blob's source file disappeared, changed, or became a symlink (blocking).
+pub(crate) fn check_blob_stamp(s: &FileStamp) -> std::result::Result<(), String> {
+    match fs::symlink_metadata(&s.path) {
+        Ok(md) if md.file_type().is_symlink() => {
+            Err(format!("source file is a symlink: {}", s.name))
+        }
+        Ok(md) if md.is_file() && md.len() == s.size && mtime_ns(&md) == s.mtime_ns => Ok(()),
+        Ok(_) => Err(format!("source file was modified: {}", s.name)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("source file was removed: {}", s.name))
+        }
+        Err(e) => Err(format!("source file is unreadable: {}: {e}", s.name)),
+    }
+}
+
 /// `Err(reason)` if a source file disappeared or changed (blocking).
 pub(crate) fn check_stamps(stamps: &[FileStamp]) -> std::result::Result<(), String> {
     for s in stamps {
@@ -318,13 +333,19 @@ impl Default for ConnLimits {
     }
 }
 
+/// State of a raw blob served to one update channel.
+#[derive(Default)]
+struct ChannelBlob {
+    /// Stored in `FsStore` as a current document (no external file stamp needed).
+    doc: bool,
+    /// External file imported by reference, checked periodically.
+    file: Option<(FileStamp, Instant)>,
+}
+
 /// A raw blob served to the members of update channels.
 struct Provided {
     /// Channel rooms (`RoomSecret::channel_room`) that serve it.
-    channels: HashSet<[u8; 16]>,
-    /// Source file imported by reference; `None` = the bytes live in the store.
-    file: Option<FileStamp>,
-    last_check: Instant,
+    channels: HashMap<[u8; 16], ChannelBlob>,
 }
 
 /// Whether a peer is online in a channel room.
@@ -410,21 +431,33 @@ impl Provider {
     }
 
     /// Serves `hash` to the online members of the channel room `channel`. `file` = the
-    /// source of a blob imported by reference (re-checked before serving).
+    /// source of a blob imported by reference (re-checked before serving); `None` = a
+    /// current document stored in `FsStore`.
     pub(crate) fn provide_blob(&self, hash: Hash, channel: [u8; 16], file: Option<(PathBuf, u64, u128)>) {
         let mut st = self.lock();
         let p = st.provided.entry(hash).or_insert_with(|| Provided {
-            channels: HashSet::new(),
-            file: None,
-            last_check: Instant::now(),
+            channels: HashMap::new(),
         });
-        p.channels.insert(channel);
-        p.file = file.map(|(path, size, mtime_ns)| FileStamp {
-            name: path.to_string_lossy().into_owned(),
-            path,
-            size,
-            mtime_ns,
-        });
+        let entry = p.channels.entry(channel).or_default();
+        match file {
+            None => entry.doc = true,
+            Some((path, size, mtime_ns)) => {
+                entry.file = Some((
+                    FileStamp {
+                        name: path.to_string_lossy().into_owned(),
+                        path,
+                        size,
+                        mtime_ns,
+                    },
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
+    /// Whether any channel on this node still serves `hash`.
+    pub(crate) fn has_provided_blob(&self, hash: &Hash) -> bool {
+        self.lock().provided.contains_key(hash)
     }
 
     /// Total bytes sent to any peer for `hash` (tests: verify resume did not re-fetch).
@@ -437,58 +470,116 @@ impl Provider {
             .sum()
     }
 
-    /// Stops serving `hash` for `channel` (for every channel if `None`).
-    pub(crate) fn unprovide_blob(&self, hash: &Hash, channel: Option<&[u8; 16]>) {
+    /// Stops serving `hash` as a document of `channel`.
+    pub(crate) fn unprovide_doc_blob(&self, hash: &Hash, channel: &[u8; 16]) {
+        self.unprovide_channel_part(hash, channel, true);
+    }
+
+    /// Stops serving `hash` as a file of `channel`.
+    pub(crate) fn unprovide_file_blob(&self, hash: &Hash, channel: &[u8; 16]) {
+        self.unprovide_channel_part(hash, channel, false);
+    }
+
+    fn unprovide_channel_part(&self, hash: &Hash, channel: &[u8; 16], is_doc: bool) {
         let mut st = self.lock();
-        let empty = match (st.provided.get_mut(hash), channel) {
-            (Some(p), Some(c)) => {
-                p.channels.remove(c);
-                p.channels.is_empty()
+        let empty = if let Some(p) = st.provided.get_mut(hash) {
+            if let Some(entry) = p.channels.get_mut(channel) {
+                if is_doc {
+                    entry.doc = false;
+                } else {
+                    entry.file = None;
+                }
+                if !entry.doc && entry.file.is_none() {
+                    p.channels.remove(channel);
+                }
             }
-            (Some(_), None) => true,
-            (None, _) => false,
+            p.channels.is_empty()
+        } else {
+            false
         };
         if empty {
             st.provided.remove(hash);
+            st.gate.forget_share(*hash);
         }
     }
 
     /// A request for a channel blob: the peer must be online in one of its channels.
     async fn authorize_channel(&self, conn: u64, request: u64, hash: Hash) -> Verdict {
-        let (peer, channels, recheck) = {
-            let mut st = self.lock();
+        struct Entry {
+            channel: [u8; 16],
+            doc: bool,
+            file: Option<(FileStamp, bool)>,
+        }
+        let (peer, entries) = {
+            let st = self.lock();
             let peer = st.conns.get(&conn).and_then(|c| c.peer);
-            let Some(p) = st.provided.get_mut(&hash) else {
+            let Some(p) = st.provided.get(&hash) else {
                 return Verdict::Denied;
             };
-            let recheck = match &p.file {
-                Some(f) if p.last_check.elapsed() >= RECHECK_EVERY => {
-                    p.last_check = Instant::now();
-                    Some(f.clone())
-                }
-                _ => None,
-            };
-            (peer, p.channels.clone(), recheck)
+            let entries: Vec<Entry> = p
+                .channels
+                .iter()
+                .map(|(c, b)| Entry {
+                    channel: *c,
+                    doc: b.doc,
+                    file: b.file.as_ref().map(|(f, at)| (f.clone(), at.elapsed() >= RECHECK_EVERY)),
+                })
+                .collect();
+            (peer, entries)
         };
         let Some(peer) = peer else { return Verdict::Denied };
-        let member = self
-            .online
-            .get()
-            .is_some_and(|online| channels.iter().any(|c| online(c, &peer)));
-        if !member {
+        let Some(online) = self.online.get() else { return Verdict::Denied };
+        let online_entries: Vec<_> = entries.into_iter().filter(|e| online(&e.channel, &peer)).collect();
+        if online_entries.is_empty() {
             return Verdict::Denied;
         }
-        if let Some(stamp) = recheck {
-            let verdict = blocking(move || Ok(check_stamps(&[stamp])))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            if let Err(reason) = verdict {
-                tracing::info!(%hash, reason, "blob.source.changed");
-                self.unprovide_blob(&hash, None);
-                return Verdict::Denied;
+        let has_doc = online_entries.iter().any(|e| e.doc);
+        let mut valid_channels: Vec<[u8; 16]> = Vec::new();
+        if has_doc {
+            valid_channels.extend(online_entries.into_iter().map(|e| e.channel));
+        } else {
+            let mut to_check = Vec::new();
+            {
+                let mut st = self.lock();
+                if let Some(p) = st.provided.get_mut(&hash) {
+                    for e in online_entries {
+                        match e.file {
+                            Some((stamp, true)) => {
+                                if let Some((_, at)) = p.channels.get_mut(&e.channel).and_then(|b| b.file.as_mut()) {
+                                    *at = Instant::now();
+                                }
+                                to_check.push((e.channel, stamp));
+                            }
+                            Some((_, false)) => valid_channels.push(e.channel),
+                            None => {}
+                        }
+                    }
+                }
+            }
+            for (c, stamp) in to_check {
+                let verdict = blocking(move || Ok(check_blob_stamp(&stamp)))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                match verdict {
+                    Ok(()) => valid_channels.push(c),
+                    Err(reason) => {
+                        tracing::info!(%hash, reason, "blob.source.changed");
+                        self.unprovide_file_blob(&hash, &c);
+                    }
+                }
             }
         }
+        if valid_channels.is_empty() {
+            return Verdict::Denied;
+        }
         let mut st = self.lock();
+        let still_served = st
+            .provided
+            .get(&hash)
+            .is_some_and(|p| valid_channels.iter().any(|c| p.channels.contains_key(c)));
+        if !still_served {
+            return Verdict::Denied;
+        }
         let active = st.active_peers(hash);
         let max = st.limits.max_peers_per_share;
         if !st.gate.may_request(hash, peer, &active, max, Instant::now()) {

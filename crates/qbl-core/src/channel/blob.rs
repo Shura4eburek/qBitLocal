@@ -151,22 +151,40 @@ fn io(e: impl std::fmt::Display) -> ChannelError {
     ChannelError::Io(std::io::Error::other(e.to_string()))
 }
 
-/// Files of `dir`, recursively; symbolic links and our own temporary files are skipped.
+/// Files of `dir`, recursively; symbolic links, junctions escaping `dir`, cycles, and our
+/// own temporary files are skipped.
 fn walk(dir: &Path) -> std::io::Result<Vec<(PathBuf, u64, u128)>> {
+    let root = std::fs::canonicalize(dir)?;
+    let mut visited = HashSet::from([root.clone()]);
     let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for entry in std::fs::read_dir(&d)? {
-            let entry = entry?;
-            let md = entry.path().symlink_metadata()?;
+    let mut stack = vec![(dir.to_path_buf(), root.clone())];
+    while let Some((d, cur_canon)) = stack.pop() {
+        let rd = match std::fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(e) if cur_canon == root => return Err(e),
+            Err(e) => {
+                tracing::warn!(dir = %d.display(), "blobs.walk skipped dir: {e}");
+                continue;
+            }
+        };
+        for entry in rd {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let Ok(md) = path.symlink_metadata() else { continue };
             let name = entry.file_name().to_string_lossy().into_owned();
             if md.file_type().is_symlink() || name.ends_with(PART_SUFFIX) || name.starts_with(STORE_PREFIX) {
                 continue;
             }
+            let Ok(canon) = std::fs::canonicalize(&path) else { continue };
+            if !canon.starts_with(&root) || canon != cur_canon.join(entry.file_name()) {
+                continue;
+            }
             if md.is_dir() {
-                stack.push(entry.path());
+                if visited.insert(canon.clone()) {
+                    stack.push((path, canon));
+                }
             } else if md.is_file() {
-                out.push((entry.path(), md.len(), mtime_ns(&md)));
+                out.push((path, md.len(), mtime_ns(&md)));
             }
         }
     }
@@ -191,10 +209,12 @@ impl Channel {
     /// Fetches the raw blob `hash` into `store` from `sources`, one at a time; the next
     /// source resumes from the verified part already stored. Returns the source that
     /// completed it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fetch_raw(
         &self,
         store: &BlobStore,
         hash: Hash,
+        max_size: u64,
         sources: &[EndpointId],
         source_kind: &'static str,
         token: &CancellationToken,
@@ -202,6 +222,8 @@ impl Channel {
     ) -> Result<EndpointId, FetchErr> {
         let endpoint = self.shared.node.inner.endpoint.clone();
         let request = GetRequest::blob(hash);
+        // Allow small Bao framing overhead while capping malicious oversized responses.
+        let limit = max_size.saturating_add(max_size / 32).saturating_add(64 * 1024);
         let mut mismatch = false;
         for &peer in sources {
             for attempt in 0..2 {
@@ -248,7 +270,16 @@ impl Channel {
                                 break;
                             }
                             Ok(None) | Ok(Some(GetProgressItem::Done(_))) => break,
-                            Ok(Some(GetProgressItem::Progress(x))) => on_progress(before + x, peer),
+                            Ok(Some(GetProgressItem::Progress(x))) => {
+                                let total = before.saturating_add(x);
+                                if total > limit {
+                                    bad_data = true;
+                                    mismatch = true;
+                                    conn.close(0u32.into(), b"oversized");
+                                    break;
+                                }
+                                on_progress(total, peer);
+                            }
                             Ok(Some(GetProgressItem::Error(e))) => {
                                 if is_hash_mismatch(&e) {
                                     bad_data = true;
@@ -303,24 +334,32 @@ impl Channel {
             return Ok(dest);
         }
         // Calls for the same hash run one after the other: the second one finds the file.
-        let gate = {
+        let entry = {
             let mut map = self.shared.ext.inflight.lock().unwrap_or_else(PoisonError::into_inner);
-            map.entry(hash).or_default().clone()
+            map.entry(hash)
+                .or_insert_with(|| Arc::new((tokio::sync::Mutex::new(()), CancellationToken::new())))
+                .clone()
         };
-        let _guard = gate.lock().await;
-        if matches(&dest, size, hash).await {
-            local(&progress);
-            return Ok(dest);
+        let guard = entry.0.lock().await;
+        let result = if entry.1.is_cancelled() {
+            Err(ChannelError::Cancelled)
+        } else if matches(&dest, size, hash).await {
+            if entry.1.is_cancelled() {
+                Err(ChannelError::Cancelled)
+            } else {
+                local(&progress);
+                Ok(dest)
+            }
+        } else {
+            self.fetch_blob_inner(hash, size, &dest, &progress, fallback_urls, &entry.1).await
+        };
+        drop(guard);
+        {
+            let mut map = self.shared.ext.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+            if map.get(&hash).is_some_and(|e| Arc::ptr_eq(e, &entry) && Arc::strong_count(e) == 2) {
+                map.remove(&hash);
+            }
         }
-        let token = CancellationToken::new();
-        self.shared
-            .ext
-            .blob_cancels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(hash, token.clone());
-        let result = self.fetch_blob_inner(hash, size, &dest, &progress, fallback_urls, &token).await;
-        self.shared.ext.blob_cancels.lock().unwrap_or_else(PoisonError::into_inner).remove(&hash);
         if let Err(e) = &result {
             tracing::info!(%hash, error = %e, "blob.fetch.failed");
         }
@@ -338,7 +377,7 @@ impl Channel {
     ) -> ChannelResult<PathBuf> {
         let parent = dest.parent().ok_or_else(|| io("destination has no parent"))?.to_path_buf();
         tokio::fs::create_dir_all(&parent).await?;
-        let needed = size + size / 10;
+        let needed = size.saturating_add(size / 10);
         let available = crate::download::free_space(&self.shared.node.inner, &parent).await?;
         if available < needed {
             return Err(ChannelError::DiskFull { needed, available });
@@ -350,12 +389,20 @@ impl Channel {
             progress(BlobProgress { hash, downloaded: 0, total: 0, bytes_per_sec: 0, source: BlobSource::Local });
             return Ok(dest.to_path_buf());
         }
-        // Already in the node store (a document, a provided file).
+        // Already in the node store (a document, a provided file). A stale TryReference
+        // entry falls through to the network instead of failing the fetch.
         let main = self.main_store();
         if is_complete(&main, &GetRequest::blob(hash)).await {
-            export_checked(&main, hash, size, &part, dest).await?;
-            progress(BlobProgress { hash, downloaded: size, total: size, bytes_per_sec: 0, source: BlobSource::Local });
-            return Ok(dest.to_path_buf());
+            match export_from_main(&main, hash, size, &part, dest).await {
+                Ok(()) => {
+                    progress(BlobProgress { hash, downloaded: size, total: size, bytes_per_sec: 0, source: BlobSource::Local });
+                    return Ok(dest.to_path_buf());
+                }
+                Err(ChannelError::HashMismatch) => return Err(ChannelError::HashMismatch),
+                Err(e) => {
+                    tracing::warn!(%hash, "stale local blob, trying network: {e}");
+                }
+            }
         }
         let mut bad = false;
         let (mirrors, peers) = self.holders(&hash);
@@ -374,7 +421,7 @@ impl Channel {
                         progress(BlobProgress { hash, downloaded: done, total: size, bytes_per_sec: meter.rate(done), source });
                     };
                     let source_kind = if tier { "mirror" } else { "peer" };
-                    match self.fetch_raw(store.as_ref(), hash, &list, source_kind, token, &report).await {
+                    match self.fetch_raw(store.as_ref(), hash, size, &list, source_kind, token, &report).await {
                         Ok(peer) => {
                             // A mismatch here means a wrong `size` (the blob itself is
                             // verified by construction); the URLs may still have the file.
@@ -433,7 +480,8 @@ impl Channel {
                     bad = true;
                 }
                 Err(UrlErr::Cancelled) => return Err(ChannelError::Cancelled),
-                Err(UrlErr::Failed(e)) | Err(UrlErr::Io(e)) => tracing::info!(url, "blob url failed: {e}"),
+                Err(UrlErr::Io(e)) => return Err(ChannelError::Io(e)),
+                Err(UrlErr::Failed(e)) => tracing::info!(url, "blob url failed: {e}"),
             }
         }
         Err(if bad { ChannelError::HashMismatch } else { ChannelError::NoSources })
@@ -442,8 +490,14 @@ impl Channel {
     /// Stops a running [`Self::fetch_blob`] of `hash`: it returns `Err(Cancelled)` and
     /// leaves no temporary files.
     pub fn cancel_blob(&self, hash: Hash) {
-        if let Some(t) = self.shared.ext.blob_cancels.lock().unwrap_or_else(PoisonError::into_inner).get(&hash) {
-            t.cancel();
+        if let Some(entry) = self.shared.ext.inflight.lock().unwrap_or_else(PoisonError::into_inner).get(&hash) {
+            entry.1.cancel();
+        }
+    }
+
+    pub(crate) fn cancel_all_blobs(&self) {
+        for entry in self.shared.ext.inflight.lock().unwrap_or_else(PoisonError::into_inner).values() {
+            entry.1.cancel();
         }
     }
 
@@ -465,9 +519,15 @@ impl Channel {
         if let Some(mut old) = old {
             if let Some(t) = old.task.take() {
                 t.abort();
+                let _ = t.await;
             }
-            for (hash, _, _) in old.files.values() {
-                self.release_hash(hash);
+            let _guard = self.shared.ext.dir_ops.lock().await;
+            let room = self.shared.room.0;
+            for (path, (hash, _, _)) in &old.files {
+                let key = path.to_string_lossy().into_owned();
+                let db = self.shared.node.inner.db.clone();
+                let _ = tokio::task::spawn_blocking(move || db.delete_blob_file(&room, &key)).await;
+                self.release_hash(hash).await;
             }
         }
         self.push_announce(true).await;
@@ -481,20 +541,32 @@ impl Channel {
                 format!("not a directory: {}", dir.display()),
             )));
         }
-        let old = self.shared.ext.dirs.lock().unwrap_or_else(PoisonError::into_inner).insert(
-            dir.clone(),
-            DirState { filter: filter.clone(), files: HashMap::new(), task: None },
-        );
-        if let Some(mut old) = old {
-            if let Some(t) = old.task.take() {
-                t.abort();
-            }
-            // Keep the hashes of the earlier scan: `scan` drops what is no longer served.
-            if let Some(d) = self.shared.ext.dirs.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&dir) {
-                d.files = old.files;
-            }
+        let old_task = self
+            .shared
+            .ext
+            .dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&dir)
+            .and_then(|d| d.task.take());
+        if let Some(t) = old_task {
+            t.abort();
+            let _ = t.await;
         }
-        let report = self.scan(&dir).await?;
+        let report = {
+            let _guard = self.shared.ext.dir_ops.lock().await;
+            let old = self.shared.ext.dirs.lock().unwrap_or_else(PoisonError::into_inner).insert(
+                dir.clone(),
+                DirState { filter: filter.clone(), files: HashMap::new(), task: None },
+            );
+            if let Some(old) = old {
+                // Keep the hashes of the earlier scan: `scan_locked` drops what is no longer served.
+                if let Some(d) = self.shared.ext.dirs.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&dir) {
+                    d.files = old.files;
+                }
+            }
+            self.scan_locked(&dir).await?
+        };
         let this = self.clone();
         let every = self.shared.opts.rescan_every;
         let scan_dir = dir.clone();
@@ -516,8 +588,13 @@ impl Channel {
     }
 
     /// One pass over a provided directory: hashes new/changed files (cache by size and
-    /// mtime), imports them by reference, drops removed ones, announces.
+    /// mtime), imports matching ones by reference, drops removed ones, announces.
     pub(crate) async fn scan(&self, dir: &Path) -> ChannelResult<ProvideReport> {
+        let _guard = self.shared.ext.dir_ops.lock().await;
+        self.scan_locked(dir).await
+    }
+
+    async fn scan_locked(&self, dir: &Path) -> ChannelResult<ProvideReport> {
         let Some(filter) = self
             .shared
             .ext
@@ -544,14 +621,45 @@ impl Channel {
         let (mut added, mut removed) = (0u32, 0u32);
         let mut report = ProvideReport::default();
         let mut files = HashMap::new();
+        let mut found_paths = HashSet::new();
         let mut last_announce = Instant::now();
         let store = self.main_store();
         let mut stale = Vec::new();
         for (path, size, mtime) in found {
+            found_paths.insert(path.clone());
             let unchanged = known.get(&path).filter(|(_, s, m)| *s == size && *m == mtime).map(|(h, _, _)| *h);
-            let hash = match unchanged {
-                Some(h) => h,
-                None => match self.import_file(&store, &path, size, mtime).await {
+            let hash = if let Some(h) = unchanged {
+                h
+            } else if let Some(f) = &filter {
+                let h = match self.hash_file_cached(&path, size, mtime).await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), "blobs.scan: {e}");
+                        continue;
+                    }
+                };
+                if !f.contains(&h) {
+                    report.skipped += 1;
+                    continue;
+                }
+                match self.import_file(&store, &path, size, mtime).await {
+                    Ok(imported) => {
+                        if let Some((old, _, _)) = known.get(&path)
+                            && *old != imported
+                        {
+                            stale.push(*old);
+                            removed += 1;
+                        }
+                        added += 1;
+                        imported
+                    }
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), "blobs.scan: {e}");
+                        continue;
+                    }
+                }
+            } else {
+                match self.import_file(&store, &path, size, mtime).await {
                     Ok(h) => {
                         if let Some((old, _, _)) = known.get(&path)
                             && *old != h
@@ -566,7 +674,7 @@ impl Channel {
                         tracing::warn!(path = %path.display(), "blobs.scan: {e}");
                         continue;
                     }
-                },
+                }
             };
             if filter.as_ref().is_some_and(|f| !f.contains(&hash)) {
                 report.skipped += 1;
@@ -583,6 +691,11 @@ impl Channel {
             }
         }
         for (path, (hash, _, _)) in &known {
+            if !found_paths.contains(path) {
+                let key = path.to_string_lossy().into_owned();
+                let db = self.shared.node.inner.db.clone();
+                let _ = tokio::task::spawn_blocking(move || db.delete_blob_file(&room, &key)).await;
+            }
             if !files.contains_key(path) && files.values().all(|(h, _, _)| h != hash) {
                 stale.push(*hash);
                 removed += 1;
@@ -592,7 +705,7 @@ impl Channel {
         self.set_dir_files(dir, files, &HashMap::new());
         // Only after the directory map no longer lists them.
         for hash in &stale {
-            self.release_hash(hash);
+            self.release_hash(hash).await;
         }
         if changed || known.is_empty() {
             tracing::info!(
@@ -618,8 +731,8 @@ impl Channel {
         }
     }
 
-    /// Stops serving `hash` unless another provided directory still has it.
-    fn release_hash(&self, hash: &Hash) {
+    /// Stops serving `hash` as a file unless another provided directory still has it.
+    async fn release_hash(&self, hash: &Hash) {
         let still = self
             .shared
             .ext
@@ -629,12 +742,46 @@ impl Channel {
             .values()
             .any(|d| d.files.values().any(|(h, _, _)| h == hash));
         if !still {
-            if self.is_current_doc_hash(hash) {
-                self.shared.node.inner.provider.provide_blob(*hash, self.shared.room.0, None);
-            } else {
-                self.shared.node.inner.provider.unprovide_blob(hash, Some(&self.shared.room.0));
+            self.shared
+                .node
+                .inner
+                .provider
+                .unprovide_file_blob(hash, &self.shared.room.0);
+            if !self.shared.node.inner.provider.has_provided_blob(hash) {
+                let store = self.main_store();
+                let _ = store.tags().delete(format!("qbl/chblob/{}", hash.to_hex())).await;
             }
         }
+    }
+
+    /// Computes or reads cached BLAKE3 without importing the file into `FsStore`.
+    async fn hash_file_cached(&self, path: &Path, size: u64, mtime: u128) -> ChannelResult<Hash> {
+        let key = path.to_string_lossy().into_owned();
+        let id = self.shared.room.0;
+        let db = self.shared.node.inner.db.clone();
+        let k = key.clone();
+        let cached = tokio::task::spawn_blocking(move || db.get_blob_file(&id, &k))
+            .await
+            .map_err(io)?
+            .ok()
+            .flatten()
+            .filter(|r| r.size == size && u128::from(r.mtime) == mtime)
+            .map(|r| Hash::from_bytes(r.hash));
+        if let Some(h) = cached {
+            return Ok(h);
+        }
+        let p = path.to_path_buf();
+        let h = tokio::task::spawn_blocking(move || file_hash(&p)).await.map_err(io)??;
+        let hash = Hash::from_bytes(h);
+        let rec = BlobFileRecord {
+            path: key,
+            size,
+            mtime: u64::try_from(mtime).unwrap_or(u64::MAX),
+            hash: h,
+        };
+        let db = self.shared.node.inner.db.clone();
+        let _ = tokio::task::spawn_blocking(move || db.put_blob_file(&id, &rec)).await;
+        Ok(hash)
     }
 
     /// Imports a file by reference and remembers its hash.
@@ -700,22 +847,31 @@ impl Channel {
         set.into_iter().collect()
     }
 
-    pub(crate) fn stop_dirs(&self) {
-        let mut dirs = self.shared.ext.dirs.lock().unwrap_or_else(PoisonError::into_inner);
-        for d in dirs.values_mut() {
-            if let Some(t) = d.task.take() {
-                t.abort();
-            }
+    pub(crate) async fn stop_dirs(&self) {
+        let tasks: Vec<JoinHandle<()>> = {
+            let mut dirs = self.shared.ext.dirs.lock().unwrap_or_else(PoisonError::into_inner);
+            dirs.values_mut().filter_map(|d| d.task.take()).collect()
+        };
+        for t in &tasks {
+            t.abort();
         }
-        let hashes: Vec<Hash> = dirs.values().flat_map(|d| d.files.values().map(|(h, _, _)| *h)).collect();
-        dirs.clear();
-        drop(dirs);
+        for t in tasks {
+            let _ = t.await;
+        }
+        let _guard = self.shared.ext.dir_ops.lock().await;
+        let hashes: Vec<Hash> = {
+            let mut dirs = self.shared.ext.dirs.lock().unwrap_or_else(PoisonError::into_inner);
+            let h = dirs.values().flat_map(|d| d.files.values().map(|(h, _, _)| *h)).collect();
+            dirs.clear();
+            h
+        };
+        // Keep `qbl/chblob/` tags and `channel_blobs` records for restart caching.
         for h in hashes {
-            if self.is_current_doc_hash(&h) {
-                self.shared.node.inner.provider.provide_blob(h, self.shared.room.0, None);
-            } else {
-                self.shared.node.inner.provider.unprovide_blob(&h, Some(&self.shared.room.0));
-            }
+            self.shared
+                .node
+                .inner
+                .provider
+                .unprovide_file_blob(&h, &self.shared.room.0);
         }
     }
 }
@@ -745,6 +901,40 @@ async fn rename_part(part: &Path, dest: &Path) -> ChannelResult<()> {
     Ok(())
 }
 
+/// Exports a blob from the node's main store: `Ok` if size and BLAKE3 match; `HashMismatch`
+/// if the hash matches but `size` differs; `Io` if the local copy is missing or corrupted
+/// (a modified `TryReference` file), so the caller can fall back to the network.
+async fn export_from_main(store: &BlobStore, hash: Hash, size: u64, part: &Path, dest: &Path) -> ChannelResult<()> {
+    let _ = tokio::fs::remove_file(part).await;
+    let exported = store
+        .blobs()
+        .export_with_opts(ExportOptions { hash, mode: ExportMode::Copy, target: part.to_path_buf() })
+        .finish()
+        .await;
+    if let Err(e) = exported {
+        let _ = tokio::fs::remove_file(part).await;
+        return Err(io(format!("export: {e}")));
+    }
+    let check_path = part.to_path_buf();
+    let check = tokio::task::spawn_blocking(move || {
+        let len = std::fs::metadata(&check_path)?.len();
+        let actual = file_hash(&check_path)?;
+        Ok::<_, std::io::Error>((len, actual))
+    })
+    .await
+    .map_err(io)?
+    .map_err(ChannelError::Io)?;
+    if check.1 != *hash.as_bytes() {
+        let _ = tokio::fs::remove_file(part).await;
+        return Err(io("local blob failed blake3 check"));
+    }
+    if check.0 != size {
+        let _ = tokio::fs::remove_file(part).await;
+        return Err(ChannelError::HashMismatch);
+    }
+    rename_part(part, dest).await
+}
+
 /// Exports a complete blob to `part`, checks size and BLAKE3, renames it over `dest`.
 async fn export_checked(store: &BlobStore, hash: Hash, size: u64, part: &Path, dest: &Path) -> ChannelResult<()> {
     let _ = tokio::fs::remove_file(part).await;
@@ -764,11 +954,13 @@ async fn export_checked(store: &BlobStore, hash: Hash, size: u64, part: &Path, d
     rename_part(part, dest).await
 }
 
+type InflightBlob = Arc<(tokio::sync::Mutex<()>, CancellationToken)>;
+
 /// Shared state for the parts of a channel added by 003.
 #[derive(Default)]
 pub(crate) struct Ext {
-    pub(crate) blob_cancels: std::sync::Mutex<HashMap<Hash, CancellationToken>>,
-    pub(crate) inflight: std::sync::Mutex<HashMap<Hash, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) inflight: std::sync::Mutex<HashMap<Hash, InflightBlob>>,
+    pub(crate) dir_ops: tokio::sync::Mutex<()>,
     pub(crate) dirs: std::sync::Mutex<HashMap<PathBuf, DirState>>,
     pub(crate) docs: std::sync::Mutex<HashMap<String, super::docs::DocRuntime>>,
     pub(crate) mirror: std::sync::atomic::AtomicBool,
@@ -788,12 +980,57 @@ impl Channel {
     pub async fn debug_fetch_from(&self, hash: Hash, peer: EndpointId) -> bool {
         let store = iroh_blobs::store::mem::MemStore::new();
         let token = CancellationToken::new();
-        self.fetch_raw(store.as_ref(), hash, &[peer], "debug", &token, &|_, _| {}).await.is_ok()
+        self.fetch_raw(store.as_ref(), hash, u64::MAX, &[peer], "debug", &token, &|_, _| {}).await.is_ok()
     }
 
     /// Test hook: bytes sent by this node's provider for `hash`.
     #[doc(hidden)]
     pub fn debug_sent_bytes(&self, hash: Hash) -> u64 {
         self.shared.node.inner.provider.sent_bytes_of(hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walk_skips_symlinks_and_junctions() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        let outside = root_tmp.path().join("outside");
+        let dir = root_tmp.path().join("mirror");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"nope").unwrap();
+        let ok_file = dir.join("ok.txt");
+        std::fs::write(&ok_file, b"yes").unwrap();
+
+        #[cfg(windows)]
+        {
+            let j_out = dir.join("esc");
+            let j_loop = dir.join("loop");
+            let s1 = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&j_out)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            let s2 = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&j_loop)
+                .arg(&dir)
+                .status()
+                .unwrap();
+            assert!(s1.success() && s2.success(), "mklink /J failed: {s1:?} {s2:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, dir.join("esc")).unwrap();
+            std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        }
+
+        let files = walk(&dir).unwrap();
+        let paths: Vec<_> = files.into_iter().map(|(p, _, _)| p).collect();
+        assert_eq!(paths, vec![ok_file]);
     }
 }

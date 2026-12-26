@@ -40,6 +40,8 @@ const PRESENCE_EVERY: Duration = Duration::from_secs(60);
 const PRESENCE_TTL: Duration = Duration::from_secs(150);
 const PUBLISH_EVERY: Duration = Duration::from_secs(30 * 60);
 const MAX_KNOWN_PEERS: usize = 64;
+/// Upper bound on cached member announcements per channel (prevents unbounded growth).
+const MAX_ANNOUNCES: usize = MAX_KNOWN_PEERS;
 /// Catch-up asks for events from a little before our newest one, so that events created
 /// concurrently while we were away (with smaller Lamport times) are not missed.
 const CATCH_UP_WINDOW: u64 = 200;
@@ -245,7 +247,9 @@ impl Live {
             }
             (Some(ch), Body::Document { kind, doc }) => {
                 ch.seen_docs.insert(doc.id());
-                if let Some(rank) = doc.rank() {
+                if let Some(rank) = doc.rank()
+                    && ch.doc_best.get(kind).is_none_or(|(best, _)| crate::channel::doc::better(rank, *best))
+                {
                     let key = EventKey { lamport: ev.ev.lamport, id: ev.id };
                     ch.doc_best.insert(kind.clone(), (rank, key));
                 }
@@ -522,8 +526,17 @@ impl Rooms {
             {
                 let mut rooms = self.shared.lock();
                 let live = rooms.get_mut(&secret.0)?;
+                // Re-check under the lock: another ingest may have applied a better event
+                // while we were writing to the database.
+                if !live.admits(&ev) {
+                    drop(rooms);
+                    let _ = self.shared.db.delete_room_event(&secret.0, &key);
+                    return None;
+                }
                 replaced = match (&live.channel, &ev.ev.body) {
-                    (Some(ch), Body::Document { kind, .. }) => ch.doc_best.get(kind).map(|(_, k)| *k),
+                    (Some(ch), Body::Document { kind, .. }) => {
+                        ch.doc_best.get(kind).map(|(_, k)| *k).filter(|k| *k != key)
+                    }
                     _ => None,
                 };
                 live.apply(&ev);
@@ -744,13 +757,24 @@ impl Rooms {
     }
 
     fn on_announce(&self, secret: &RoomSecret, a: AnnounceV1) {
+        if !a.validate() {
+            return;
+        }
         let Ok(id) = EndpointId::from_bytes(&a.endpoint_id) else { return };
         if id == self.shared.me {
             return;
         }
-        if let Some(ch) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.channel.as_mut()) {
-            ch.announces.insert(id, (a, Instant::now()));
+        let mut rooms = self.shared.lock();
+        let Some(live) = rooms.get_mut(&secret.0) else { return };
+        let ttl = live.presence_ttl;
+        let Some(ch) = live.channel.as_mut() else { return };
+        if !ch.announces.contains_key(&id) {
+            ch.announces.retain(|_, (_, seen)| seen.elapsed() < ttl);
+            if ch.announces.len() >= MAX_ANNOUNCES {
+                return;
+            }
         }
+        ch.announces.insert(id, (a, Instant::now()));
     }
 
     fn remember_peer(&self, secret: &RoomSecret, peer: EndpointId) {
@@ -2061,5 +2085,115 @@ mod tests {
         assert_eq!(live.catch_up_after(), None);
         live.channel = None;
         assert!(live.catch_up_after().is_some(), "rooms keep the window");
+    }
+
+    #[test]
+    fn apply_does_not_rollback_doc_best() {
+        use crate::channel::doc::{DocV1, SignedDoc};
+        let publisher = PublisherSecret::generate();
+        let relay = SecretKey::from_bytes(&[7; 32]);
+        let (mut live, _rx) = channel_live(publisher.public());
+        let topic = live.topic;
+        let mk = |seq: u64, lamport: u64| {
+            let doc = SignedDoc::sign(
+                &publisher,
+                &DocV1 { channel: topic, kind: "catalog".into(), seq, size: 1, blake3: [seq as u8; 32] },
+            );
+            event(topic, &relay, lamport, Body::Document { kind: "catalog".into(), doc })
+        };
+        let ev3 = mk(3, 1);
+        let ev2 = mk(2, 2);
+        assert!(live.admits(&ev3));
+        live.apply(&ev3);
+        let best_before = live.channel.as_ref().unwrap().doc_best.get("catalog").copied().unwrap();
+        assert!(!live.admits(&ev2));
+        live.apply(&ev2);
+        assert_eq!(live.channel.as_ref().unwrap().doc_best.get("catalog").copied().unwrap(), best_before);
+    }
+
+    #[tokio::test]
+    async fn on_announce_rejects_invalid_and_caps_entries() {
+        use crate::channel::announce::{AnnounceV1, DocRef, HaveSet};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Store::open(dir.path()).unwrap());
+        let me_key = SecretKey::from_bytes(&[0; 32]);
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(me_key.clone())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let rooms = Rooms::new(
+            me_key,
+            gossip,
+            endpoint.clone(),
+            db,
+            EventBus::new(),
+            "me".into(),
+            None,
+        );
+        let publisher = PublisherSecret::generate();
+        let (live, _rx) = channel_live(publisher.public());
+        let secret = live.secret;
+        rooms.shared.lock().insert(secret.0, live);
+
+        // Invalid announce (k == 0 Bloom, bad doc kind) is ignored.
+        let id1 = SecretKey::from_bytes(&[1; 32]).public();
+        rooms.on_announce(
+            &secret,
+            AnnounceV1 {
+                endpoint_id: *id1.as_bytes(),
+                mirror: false,
+                docs: Vec::new(),
+                have: HaveSet::Bloom { k: 0, bits: vec![0] },
+            },
+        );
+        rooms.on_announce(
+            &secret,
+            AnnounceV1 {
+                endpoint_id: *id1.as_bytes(),
+                mirror: false,
+                docs: vec![DocRef { kind: "BAD".into(), seq: 1, body: [0; 32], content: [0; 32] }],
+                have: HaveSet::Prefixes(Vec::new()),
+            },
+        );
+        assert!(rooms.channel_announces(&secret).is_empty());
+
+        // Fill up to MAX_ANNOUNCES, then ensure an extra ID does not evict existing members.
+        let mut first_id = None;
+        for i in 1..=(MAX_ANNOUNCES as u8) {
+            let pid = SecretKey::from_bytes(&[i; 32]).public();
+            if first_id.is_none() {
+                first_id = Some(pid);
+            }
+            rooms.on_announce(
+                &secret,
+                AnnounceV1 {
+                    endpoint_id: *pid.as_bytes(),
+                    mirror: false,
+                    docs: Vec::new(),
+                    have: HaveSet::Prefixes(vec![[i; 8]]),
+                },
+            );
+        }
+        assert_eq!(rooms.channel_announces(&secret).len(), MAX_ANNOUNCES);
+        let extra = SecretKey::from_bytes(&[200; 32]).public();
+        rooms.on_announce(
+            &secret,
+            AnnounceV1 {
+                endpoint_id: *extra.as_bytes(),
+                mirror: false,
+                docs: Vec::new(),
+                have: HaveSet::Prefixes(vec![[200; 8]]),
+            },
+        );
+        let list = rooms.channel_announces(&secret);
+        assert_eq!(list.len(), MAX_ANNOUNCES);
+        assert!(list.iter().any(|(id, _, _)| Some(*id) == first_id));
+        assert!(!list.iter().any(|(id, _, _)| *id == extra));
+        endpoint.close().await;
     }
 }

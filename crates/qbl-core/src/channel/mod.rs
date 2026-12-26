@@ -453,6 +453,9 @@ impl Channel {
         for signed in rooms.channel_manifests(&self.shared.room) {
             self.on_manifest(signed, true);
         }
+        for signed in rooms.channel_docs(&self.shared.room) {
+            self.on_doc(signed, None);
+        }
         if !answered {
             return Err(ChannelError::NoSources);
         }
@@ -594,8 +597,9 @@ impl Channel {
         for (_, token) in self.shared.cancels.lock().unwrap_or_else(PoisonError::into_inner).drain() {
             token.cancel();
         }
+        self.cancel_all_blobs();
         self.stop_serving().await;
-        self.stop_dirs();
+        self.stop_dirs().await;
         self.stop_docs();
         self.shared.node.inner.rooms.close_channel(&self.shared.room);
         if self.shared.own_node {

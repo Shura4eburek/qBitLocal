@@ -483,3 +483,120 @@ async fn client_provides_bloom_and_002_member() {
         n.shutdown().await;
     }
 }
+
+/// UrlErr::Io bubbles up as ChannelError::Io, u64::MAX size returns DiskFull without
+/// overflowing, cancelling concurrent fetches cancels both, a stale local TryReference
+/// falls back to URL, filtered `provide` does not import skipped files, and two channels
+/// sharing a hash isolate file stamp invalidation from document serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn url_io_overflow_cancel_race_stale_local_filter_and_multi_channel() {
+    let w = World::new();
+    let c = w.node("client").await;
+    let client = w.open(&c, &[], |_| {}).await;
+
+    // size = u64::MAX returns DiskFull without overflow panic.
+    let err = client
+        .fetch_blob(Hash::new(b"huge"), u64::MAX, &w.dest("huge.bin"), |_| {}, &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ChannelError::DiskFull { .. }), "{err:?}");
+
+    // UrlErr::Io surfaces as ChannelError::Io (part path is a directory).
+    let body = vec![0x42u8; 8 * 1024];
+    let hb = Hash::new(&body);
+    let srv = http(body.clone(), false).await;
+    let io_dest = w.dest("url-io.bin");
+    let io_part = w.dest("url-io.bin.qbl-part");
+    std::fs::create_dir_all(&io_part).unwrap();
+    let err = client
+        .fetch_blob(hb, body.len() as u64, &io_dest, |_| {}, std::slice::from_ref(&srv.url))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ChannelError::Io(_)), "{err:?}");
+    assert!(!io_dest.exists());
+    std::fs::remove_dir_all(&io_part).unwrap();
+
+    // Cancelling while two fetch_blob calls wait on the same hash cancels both.
+    let slow_body = vec![7u8; 2 * 1024 * 1024];
+    let slow_len = slow_body.len() as u64;
+    let hs = Hash::new(&slow_body);
+    let slow = http(slow_body, true).await;
+    let dest = w.dest("cancel-both.bin");
+    let (c1, c2) = (client.clone(), client.clone());
+    let (d1, d2) = (dest.clone(), dest.clone());
+    let (u1, u2) = (slow.url.clone(), slow.url.clone());
+    let t1 = tokio::spawn(async move { c1.fetch_blob(hs, slow_len, &d1, |_| {}, &[u1]).await });
+    let t2 = tokio::spawn(async move { c2.fetch_blob(hs, slow_len, &d2, |_| {}, &[u2]).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    client.cancel_blob(hs);
+    let (r1, r2) = (t1.await.unwrap(), t2.await.unwrap());
+    assert!(matches!(r1, Err(ChannelError::Cancelled)), "{r1:?}");
+    assert!(matches!(r2, Err(ChannelError::Cancelled)), "{r2:?}");
+    assert_eq!(slow.hits.load(Ordering::SeqCst), 1);
+    assert!(!dest.exists());
+    assert!(no_temp_files(dest.parent().unwrap()));
+
+    // Stale local TryReference falls back to URL instead of failing the fetch.
+    let stale_dir = w.dir("stale");
+    let stale = put(&stale_dir, "stale.bin", 64 * 1024, 31);
+    let orig = std::fs::read(stale_dir.join("stale.bin")).unwrap();
+    client.provide_all(&stale_dir).await.unwrap();
+    std::fs::write(stale_dir.join("stale.bin"), vec![0xaa; 64 * 1024]).unwrap();
+    let good_srv = http(orig.clone(), false).await;
+    let (seen, cb) = sources();
+    let out = client
+        .fetch_blob(stale.0, stale.1, &w.dest("stale-out.bin"), cb, std::slice::from_ref(&good_srv.url))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), orig);
+    assert!(matches!(seen.lock().unwrap().last(), Some(BlobSource::Url(_))));
+
+    // Filtered provide does not import skipped files or re-import on repeat scan.
+    let fdir = w.dir("filtered");
+    let keep = put(&fdir, "keep.bin", 4096, 41);
+    let skip = put(&fdir, "skip.bin", 4096, 42);
+    let pnode = w.node("filter-peer").await;
+    let pch = w.open(&pnode, &[&c], |_| {}).await;
+    let r1 = pch.provide(&[keep.0], &fdir).await.unwrap();
+    assert_eq!((r1.files, r1.skipped, pch.debug_imports()), (1, 1, 1));
+    let r2 = pch.provide(&[keep.0], &fdir).await.unwrap();
+    assert_eq!((r2.files, r2.skipped, pch.debug_imports()), (1, 1, 1));
+    wait_holders(&client, &keep.0, 1).await;
+    assert!(!client.debug_fetch_from(skip.0, pnode.endpoint_id()).await);
+    assert!(client.debug_fetch_from(keep.0, pnode.endpoint_id()).await);
+
+    // Two channels on the same Node sharing one hash: channel 1 serves it as a document,
+    // channel 2 serves it as a file. Modifying the file drops only channel 2.
+    let id2 = RoomSecret::random().display();
+    let key2 = PublisherSecret::generate();
+    let opts2 = ChannelOptions::new(w.tmp.path());
+    let ch1 = pch;
+    let ch2 = Channel::open_on(&pnode, &id2, &key2.public().display(), opts2).await.unwrap();
+    let c2_node = w.node("c2").await;
+    let mut c2_opts = ChannelOptions::new(w.tmp.path());
+    c2_opts.bootstrap = vec![pnode.endpoint_id()];
+    let c2 = Channel::open_on(&c2_node, &id2, &key2.public().display(), c2_opts).await.unwrap();
+    wait_until(TIMEOUT, || async {
+        ch1.online().contains(&c.endpoint_id()) && ch2.online().contains(&c2_node.endpoint_id())
+    })
+    .await;
+
+    let shared_dir = w.dir("shared-multi");
+    let shared = put(&shared_dir, "shared.bin", 8 * 1024, 55);
+    let shared_bytes = std::fs::read(shared_dir.join("shared.bin")).unwrap();
+    ch2.provide_all(&shared_dir).await.unwrap();
+    ch1.publish_doc(&w.key, "shared", shared_bytes, None).await.unwrap();
+    wait_holders(&c2, &shared.0, 1).await;
+    assert!(c2.debug_fetch_from(shared.0, pnode.endpoint_id()).await);
+    assert!(client.debug_fetch_from(shared.0, pnode.endpoint_id()).await);
+
+    // Overwrite file (same size) and wait past RECHECK_EVERY (10 s).
+    std::fs::write(shared_dir.join("shared.bin"), vec![0xbb; 8 * 1024]).unwrap();
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    assert!(!c2.debug_fetch_from(shared.0, pnode.endpoint_id()).await, "channel 2 file invalidated");
+    assert!(client.debug_fetch_from(shared.0, pnode.endpoint_id()).await, "channel 1 doc stays served");
+
+    for n in [&c2_node, &pnode, &c] {
+        n.shutdown().await;
+    }
+}

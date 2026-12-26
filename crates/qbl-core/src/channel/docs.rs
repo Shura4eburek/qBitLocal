@@ -82,6 +82,31 @@ impl Channel {
         c.max(p)
     }
 
+    /// Whether the current document for `kind` matches `(seq, body)`.
+    pub(crate) fn has_current_doc(&self, kind: &str, seq: u64, body: [u8; 32]) -> bool {
+        let docs = self.shared.ext.docs.lock().unwrap_or_else(PoisonError::into_inner);
+        docs.get(kind)
+            .and_then(|d| d.current.as_ref())
+            .is_some_and(|c| c.header.seq == seq && c.signed.body() == body)
+    }
+
+    /// Current document content hash for `kind`, if any.
+    pub(crate) fn current_doc_hash(&self, kind: &str) -> Option<[u8; 32]> {
+        let docs = self.shared.ext.docs.lock().unwrap_or_else(PoisonError::into_inner);
+        docs.get(kind)?.current.as_ref().map(|c| c.header.blake3)
+    }
+
+    /// Updates the named `FsStore` tag of `kind` to point at its current document hash.
+    pub(crate) async fn set_doc_tag(&self, kind: &str) {
+        if let Some(h) = self.current_doc_hash(kind) {
+            let store = self.main_store_ref();
+            let _ = store
+                .tags()
+                .set(doc_tag(&self.shared.room.0, kind), HashAndFormat::raw(Hash::from_bytes(h)))
+                .await;
+        }
+    }
+
     /// At open: stored states, then headers of the log that are better.
     pub(crate) async fn load_docs(&self) {
         let id = self.shared.room.0;
@@ -98,6 +123,7 @@ impl Channel {
                 && let Some(header) = self.checked(&signed, &st.kind)
                 && let Ok(bytes) = store.blobs().get_bytes(Hash::from_bytes(header.blake3)).await
                 && bytes.len() as u64 == header.size
+                && *blake3::hash(&bytes).as_bytes() == header.blake3
             {
                 self.shared
                     .node
@@ -230,6 +256,27 @@ impl Channel {
         };
         let body = signed.body();
         let content = Hash::from_bytes(header.blake3);
+        let store = self.main_store_ref();
+
+        // Empty document: no network needed.
+        if header.size == 0 && header.blake3 == *blake3::hash(b"").as_bytes() {
+            let Ok(temp) = store.add_bytes(Vec::new()).await else {
+                let mut docs = self.shared.ext.docs.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(p) = docs.get_mut(kind).and_then(|rt| rt.pending.as_mut())
+                    && p.signed == signed
+                {
+                    p.fetching = false;
+                }
+                return;
+            };
+            if self.make_current(kind, signed, header, Arc::from([])) {
+                self.set_doc_tag(kind).await;
+                self.push_announce(true).await;
+            }
+            drop(temp);
+            return;
+        }
+
         // Members announcing exactly this document first, then the relays of the header.
         let mut sources: Vec<EndpointId> = self
             .shared
@@ -246,69 +293,110 @@ impl Channel {
                 sources.push(f);
             }
         }
-        let store = self.main_store_ref();
-        let token = CancellationToken::new();
-        let complete = store
+        let valid_bytes = |b: &bytes::Bytes| {
+            b.len() as u64 == header.size && *blake3::hash(b).as_bytes() == header.blake3
+        };
+        let mut local_bytes = None;
+        if store
             .remote()
             .local_for_request(GetRequest::blob(content))
             .await
-            .is_ok_and(|l| l.is_complete());
-        let (ok, raw_mismatch) = if complete {
-            (true, false)
-        } else {
-            match self.fetch_raw(&store, content, &sources, "doc", &token, &|_, _| {}).await {
-                Ok(_) => (true, false),
-                Err(super::blob::FetchErr::Mismatch) => (false, true),
-                Err(_) => (false, false),
+            .is_ok_and(|l| l.is_complete())
+            && let Ok(b) = store.blobs().get_bytes(content).await
+            && valid_bytes(&b)
+        {
+            local_bytes = Some(b);
+        }
+        let (bytes, from_net) = match local_bytes {
+            Some(b) => (Some(b), false),
+            None => {
+                let mem = iroh_blobs::store::mem::MemStore::new();
+                let token = CancellationToken::new();
+                let (ok, raw_mismatch) = match self
+                    .fetch_raw(mem.as_ref(), content, header.size, &sources, "doc", &token, &|_, _| {})
+                    .await
+                {
+                    Ok(_) => (true, false),
+                    Err(super::blob::FetchErr::Mismatch) => (false, true),
+                    Err(_) => (false, false),
+                };
+                let fetched = if ok {
+                    mem.blobs().get_bytes(content).await.ok().filter(valid_bytes)
+                } else {
+                    None
+                };
+                if fetched.is_none() {
+                    let reason = if ok || raw_mismatch { "content" } else { "no_sources" };
+                    tracing::info!(kind, seq = header.seq, reason, sources = sources.len(), "doc.fetch.failed");
+                }
+                (fetched, true)
             }
         };
-        let bytes = if ok { store.blobs().get_bytes(content).await.ok() } else { None };
-        let bytes = bytes.filter(|b| b.len() as u64 == header.size);
         let Some(bytes) = bytes else {
-            let reason = if ok || raw_mismatch { "content" } else { "no_sources" };
-            tracing::info!(kind, seq = header.seq, reason, sources = sources.len(), "doc.fetch.failed");
             let mut docs = self.shared.ext.docs.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(p) = docs.get_mut(kind).and_then(|rt| rt.pending.as_mut()) {
+            if let Some(p) = docs.get_mut(kind).and_then(|rt| rt.pending.as_mut())
+                && p.signed == signed
+            {
                 p.fetching = false;
             }
             return;
         };
-        let _ = store
-            .tags()
-            .set(doc_tag(&self.shared.room.0, kind), HashAndFormat::raw(content))
-            .await;
-        self.make_current(kind, signed, header, Arc::from(bytes.to_vec()));
-        self.push_announce(true).await;
+        let temp = if from_net {
+            match store.add_bytes(bytes.clone()).await {
+                Ok(t) => Some(t),
+                Err(_) => {
+                    let mut docs = self.shared.ext.docs.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(p) = docs.get_mut(kind).and_then(|rt| rt.pending.as_mut())
+                        && p.signed == signed
+                    {
+                        p.fetching = false;
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if self.make_current(kind, signed, header, Arc::from(bytes.to_vec())) {
+            self.set_doc_tag(kind).await;
+            self.push_announce(true).await;
+        }
+        drop(temp);
     }
 
     /// Installs a checked document as current (if still the best) and notifies.
-    pub(crate) fn make_current(&self, kind: &str, signed: SignedDoc, header: DocV1, content: Arc<[u8]>) {
+    pub(crate) fn make_current(&self, kind: &str, signed: SignedDoc, header: DocV1, content: Arc<[u8]>) -> bool {
         let rank = (header.seq, signed.body());
-        let old_content = {
+        let (old_content, old_still_doc) = {
             let mut docs = self.shared.ext.docs.lock().unwrap_or_else(PoisonError::into_inner);
             let rt = docs.entry(kind.to_owned()).or_default();
             if let Some(c) = &rt.current
                 && !better(rank, (c.header.seq, c.signed.body()))
             {
-                return;
+                return false;
             }
             if rt.pending.as_ref().is_some_and(|p| p.signed == signed || !better((p.header.seq, p.signed.body()), rank)) {
                 rt.pending = None;
             }
             let old = rt.current.take().map(|c| c.header.blake3);
             rt.current = Some(Current { signed, header: header.clone(), content });
-            old
+            let still = old.is_some_and(|h| {
+                docs.values()
+                    .any(|r| r.current.as_ref().is_some_and(|c| c.header.blake3 == h))
+            });
+            (old, still)
         };
         let provider = &self.shared.node.inner.provider;
-        if let Some(old) = old_content
-            && old != header.blake3
-        {
-            provider.unprovide_blob(&Hash::from_bytes(old), Some(&self.shared.room.0));
-        }
         provider.provide_blob(Hash::from_bytes(header.blake3), self.shared.room.0, None);
+        if let Some(old) = old_content
+            && !old_still_doc
+        {
+            provider.unprovide_doc_blob(&Hash::from_bytes(old), &self.shared.room.0);
+        }
         self.persist_doc(kind);
         tracing::info!(kind, seq = header.seq, "doc.new");
         let _ = self.shared.events.send(ChannelEvent::Document { kind: kind.to_owned() });
+        true
     }
 
     /// Whether `hash` is the content of any current document in this channel.
@@ -323,12 +411,12 @@ impl Channel {
             let docs = self.shared.ext.docs.lock().unwrap_or_else(PoisonError::into_inner);
             docs.values().filter_map(|d| d.current.as_ref().map(|c| c.header.blake3)).collect()
         };
-        let provided = self.provided_hashes();
         for h in hashes {
-            let hash = Hash::from_bytes(h);
-            if !provided.contains(&hash) {
-                self.shared.node.inner.provider.unprovide_blob(&hash, Some(&self.shared.room.0));
-            }
+            self.shared
+                .node
+                .inner
+                .provider
+                .unprovide_doc_blob(&Hash::from_bytes(h), &self.shared.room.0);
         }
     }
 

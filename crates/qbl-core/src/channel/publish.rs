@@ -248,10 +248,23 @@ impl Channel {
         };
         let header = DocV1 { channel: self.shared.topic, kind: kind.into(), seq, size, blake3 };
         let signed = SignedDoc::sign(key, &header);
+        let store = self.shared.node.inner.blobs.as_ref().clone();
         if let Some((s, body, _)) = known
             && s == seq
         {
             if body == signed.body() {
+                if !self.has_current_doc(kind, seq, body) {
+                    let temp = store
+                        .add_bytes(content.clone())
+                        .await
+                        .map_err(|e| ChannelError::Network(format!("store: {e}")))?;
+                    self.make_current(kind, signed, header, std::sync::Arc::from(content));
+                    self.set_doc_tag(kind).await;
+                    drop(temp);
+                    let k = kind.to_owned();
+                    let db = self.shared.node.inner.db.clone();
+                    let _ = tokio::task::spawn_blocking(move || db.put_pub_doc_seq(&id, &k, seq)).await;
+                }
                 self.push_announce(true).await;
                 return Ok(DocOutcome { kind: kind.into(), seq, size, blake3: Hash::from_bytes(blake3), published: false });
             }
@@ -262,26 +275,44 @@ impl Channel {
             // is only allowed with the same content, which we cannot check offline.
             return Err(ChannelError::SeqNotGreater { kind: kind.into(), seq, latest: seq });
         }
-        let store = self.shared.node.inner.blobs.as_ref().clone();
-        let tag = super::docs::doc_tag(&self.shared.room.0, kind);
-        store
+        let temp = store
             .add_bytes(content.clone())
-            .with_named_tag(tag)
             .await
             .map_err(|e| ChannelError::Network(format!("store: {e}")))?;
-        self.make_current(kind, signed.clone(), header, std::sync::Arc::from(content));
-        let k = kind.to_owned();
-        let db = self.shared.node.inner.db.clone();
-        let _ = tokio::task::spawn_blocking(move || db.put_pub_doc_seq(&id, &k, seq)).await;
+        let hash = Hash::from_bytes(blake3);
+        let had_doc = self.is_current_doc_hash(&hash);
+        // Make the bytes servable before the header goes out; roll back if publishing fails.
         self.shared
             .node
             .inner
+            .provider
+            .provide_blob(hash, self.shared.room.0, None);
+        if let Err(e) = self
+            .shared
+            .node
+            .inner
             .rooms
-            .publish_doc(&self.shared.room, kind.to_owned(), signed)
-            .await?;
+            .publish_doc(&self.shared.room, kind.to_owned(), signed.clone())
+            .await
+        {
+            if !had_doc {
+                self.shared
+                    .node
+                    .inner
+                    .provider
+                    .unprovide_doc_blob(&hash, &self.shared.room.0);
+            }
+            return Err(e.into());
+        }
+        self.make_current(kind, signed, header, std::sync::Arc::from(content));
+        self.set_doc_tag(kind).await;
+        drop(temp);
+        let k = kind.to_owned();
+        let db = self.shared.node.inner.db.clone();
+        let _ = tokio::task::spawn_blocking(move || db.put_pub_doc_seq(&id, &k, seq)).await;
         self.push_announce(true).await;
         tracing::info!(kind, seq, size, "doc.published");
-        Ok(DocOutcome { kind: kind.into(), seq, size, blake3: Hash::from_bytes(blake3), published: true })
+        Ok(DocOutcome { kind: kind.into(), seq, size, blake3: hash, published: true })
     }
 
     /// Waits until another member announces the current document `kind` at `seq` (it has
@@ -317,13 +348,14 @@ impl Channel {
 
     /// Online members that announce the current document `kind` at `seq`.
     pub fn doc_holders(&self, kind: &str, seq: u64) -> Vec<EndpointId> {
+        let body = self.known_doc_seq(kind).filter(|(s, _, _)| *s == seq).map(|(_, b, _)| b);
         self.shared
             .node
             .inner
             .rooms
             .channel_announces(&self.shared.room)
             .into_iter()
-            .filter(|(_, a, _)| a.docs.iter().any(|d| d.kind == kind && d.seq == seq))
+            .filter(|(_, a, _)| a.docs.iter().any(|d| d.kind == kind && d.seq == seq && body.is_none_or(|b| b == d.body)))
             .map(|(id, _, _)| id)
             .collect()
     }

@@ -89,11 +89,11 @@ impl HaveSet {
             // A received list may be unsorted: at most 256 entries, a scan is cheap.
             Self::Prefixes(list) => list.contains(&prefix(hash)),
             Self::Bloom { k, bits } => {
-                if bits.is_empty() {
+                if *k == 0 || (*k as usize) > MAX_K || bits.is_empty() || bits.len() > MAX_BLOOM_BYTES {
                     return false;
                 }
                 let m = bits.len() * 8;
-                (0..(*k as usize).min(MAX_K)).all(|j| {
+                (0..*k as usize).all(|j| {
                     let i = bloom_index(hash, j, m);
                     bits[i / 8] & (1 << (i % 8)) != 0
                 })
@@ -104,7 +104,23 @@ impl HaveSet {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Prefixes(list) => list.is_empty(),
-            Self::Bloom { bits, .. } => bits.iter().all(|b| *b == 0),
+            Self::Bloom { k, bits } => {
+                *k == 0
+                    || (*k as usize) > MAX_K
+                    || bits.is_empty()
+                    || bits.len() > MAX_BLOOM_BYTES
+                    || bits.iter().all(|b| *b == 0)
+            }
+        }
+    }
+
+    /// Limits on the wire: prevents oversized filters or zero-hash-function Bloom filters.
+    pub fn validate(&self) -> bool {
+        match self {
+            Self::Prefixes(list) => list.len() <= MAX_PREFIXES,
+            Self::Bloom { k, bits } => {
+                (1..=MAX_K as u8).contains(k) && !bits.is_empty() && bits.len() <= MAX_BLOOM_BYTES
+            }
         }
     }
 }
@@ -116,6 +132,15 @@ pub struct AnnounceV1 {
     pub mirror: bool,
     pub docs: Vec<DocRef>,
     pub have: HaveSet,
+}
+
+impl AnnounceV1 {
+    /// Checks limits and field formats of a received announcement.
+    pub fn validate(&self) -> bool {
+        self.docs.len() <= MAX_DOC_REFS
+            && self.docs.iter().all(|d| super::doc::valid_kind(&d.kind))
+            && self.have.validate()
+    }
 }
 
 /// Local part of the announcement, kept by the channel; the room adds `endpoint_id`.
@@ -202,5 +227,49 @@ mod tests {
             assert_eq!(a.docs.len(), MAX_DOC_REFS);
             assert!(local.hashes.iter().all(|x| a.have.contains(x)), "{n}: no false negatives");
         }
+    }
+
+    #[test]
+    fn rejects_malformed_announce_and_zero_k_bloom() {
+        let h = hashes(1, 3)[0];
+        let zero_k = HaveSet::Bloom { k: 0, bits: vec![0] };
+        assert!(!zero_k.contains(&h));
+        assert!(zero_k.is_empty());
+        assert!(!zero_k.validate());
+
+        let too_many_k = HaveSet::Bloom { k: (MAX_K + 1) as u8, bits: vec![0xff] };
+        assert!(!too_many_k.validate());
+        assert!(!too_many_k.contains(&h));
+        assert!(too_many_k.is_empty());
+
+        let oversized_bloom = HaveSet::Bloom { k: 1, bits: vec![0; MAX_BLOOM_BYTES + 1] };
+        assert!(!oversized_bloom.validate());
+        assert!(!oversized_bloom.contains(&h));
+        assert!(oversized_bloom.is_empty());
+
+        let too_many_prefixes = HaveSet::Prefixes(vec![[0; 8]; MAX_PREFIXES + 1]);
+        assert!(!too_many_prefixes.validate());
+
+        let base = AnnounceV1 {
+            endpoint_id: [1; 32],
+            mirror: false,
+            docs: Vec::new(),
+            have: HaveSet::Prefixes(Vec::new()),
+        };
+        assert!(base.validate());
+
+        let mut too_many_docs = base.clone();
+        too_many_docs.docs = (0..MAX_DOC_REFS + 1)
+            .map(|i| DocRef { kind: format!("d{i}"), seq: 1, body: [0; 32], content: [0; 32] })
+            .collect();
+        assert!(!too_many_docs.validate());
+
+        let mut bad_kind = base.clone();
+        bad_kind.docs = vec![DocRef { kind: "Bad Kind".into(), seq: 1, body: [0; 32], content: [0; 32] }];
+        assert!(!bad_kind.validate());
+
+        let mut bad_have = base;
+        bad_have.have = zero_k;
+        assert!(!bad_have.validate());
     }
 }

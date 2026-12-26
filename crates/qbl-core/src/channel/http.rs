@@ -12,14 +12,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 5;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum UrlErr {
     /// The source answered other bytes than the hash (or more/fewer than `size`).
     Mismatch,
     /// Network, HTTP status, unsupported scheme.
     Failed(String),
     Cancelled,
-    Io(String),
+    Io(std::io::Error),
 }
 
 fn client() -> Result<reqwest::Client, UrlErr> {
@@ -72,7 +72,7 @@ async fn fetch_inner(
     if response.content_length().is_some_and(|n| n != size) {
         return Err(UrlErr::Mismatch);
     }
-    let mut file = tokio::fs::File::create(part).await.map_err(|e| UrlErr::Io(e.to_string()))?;
+    let mut file = tokio::fs::File::create(part).await.map_err(UrlErr::Io)?;
     let mut hasher = blake3::Hasher::new();
     let mut got = 0u64;
     let mut stream = response.bytes_stream();
@@ -87,16 +87,16 @@ async fn fetch_inner(
             Ok(Some(Err(e))) => return Err(UrlErr::Failed(e.to_string())),
             Ok(Some(Ok(c))) => c,
         };
-        got += chunk.len() as u64;
+        got = got.saturating_add(chunk.len() as u64);
         if got > size {
             return Err(UrlErr::Mismatch);
         }
         hasher.update(&chunk);
-        file.write_all(&chunk).await.map_err(|e| UrlErr::Io(e.to_string()))?;
+        file.write_all(&chunk).await.map_err(UrlErr::Io)?;
         on_progress(got);
     }
-    file.flush().await.map_err(|e| UrlErr::Io(e.to_string()))?;
-    file.sync_all().await.map_err(|e| UrlErr::Io(e.to_string()))?;
+    file.flush().await.map_err(UrlErr::Io)?;
+    file.sync_all().await.map_err(UrlErr::Io)?;
     drop(file);
     if got != size || *hasher.finalize().as_bytes() != hash {
         return Err(UrlErr::Mismatch);

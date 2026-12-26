@@ -491,3 +491,41 @@ async fn older_version_with_keep_1_and_a_deleted_cache_file() {
     b.shutdown().await;
     p.shutdown().await;
 }
+
+/// Regression: the shared rendezvous record of a channel must keep earlier members. A
+/// member that publishes it before it sees the others online must not drop them, or a
+/// newcomer without bootstrap finds only the publisher, who is gone by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn newcomer_without_bootstrap_finds_a_client_seed_after_the_publisher_left() {
+    let w = World::new();
+    let p = w.node("publisher").await;
+    let a = w.node("a").await;
+    // A is in the record first; the publisher then joins and publishes the record before
+    // A's presence reaches it.
+    let ca = w.open(&a, ChannelRole::Client, &[&p]).await;
+    let pub_ch = w.open(&p, ChannelRole::Publisher, &[]).await;
+    let m = pub_ch
+        .publish(&w.key, request(&w.archive("app.zip", MIB, 40), "1.0.0"))
+        .await
+        .unwrap()
+        .manifest()
+        .clone();
+    wait_latest(&ca, "1.0.0").await;
+    ca.download(&m, &w.dest("a"), |_| {}).await.unwrap();
+    pub_ch.close().await;
+    p.shutdown().await;
+
+    let c = w.node("c").await;
+    let cc = w
+        .open_with(&c, ChannelRole::Client, &[], |o| o.source_timeout = Duration::from_secs(20))
+        .await;
+    cc.refresh(Duration::from_secs(20)).await.expect("the newcomer finds A through the rendezvous record");
+    let got = wait_latest(&cc, "1.0.0").await;
+    cc.download(&got, &w.dest("c"), |_| {}).await.unwrap();
+    assert_eq!(file_hash(&w.dest("c")), m.blake3);
+
+    cc.close().await;
+    ca.close().await;
+    c.shutdown().await;
+    a.shutdown().await;
+}

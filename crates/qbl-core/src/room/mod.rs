@@ -675,15 +675,22 @@ impl Rooms {
         let Some(r) = &self.shared.rendezvous else {
             return;
         };
-        let mut peers = vec![self.shared.me];
-        peers.extend(
-            self.shared
-                .lock()
-                .get(&secret.0)
-                .map(|l| l.online())
-                .unwrap_or_default(),
-        );
-        r.publish(&secret.spot(), &peers).await;
+        let (online, channel) = self
+            .shared
+            .lock()
+            .get(&secret.0)
+            .map(|l| (l.online(), l.channel.is_some()))
+            .unwrap_or_default();
+        if channel {
+            // A channel record outlives its writers: the publisher leaves, clients keep
+            // serving. A member that does not see the others online yet must not drop them,
+            // so the record is merged (me, online, earlier ones), not replaced.
+            r.announce(&secret.spot(), self.shared.me, &online).await;
+        } else {
+            let mut peers = vec![self.shared.me];
+            peers.extend(online);
+            r.publish(&secret.spot(), &peers).await;
+        }
         if let Some(l) = self.shared.lock().get_mut(&secret.0) {
             l.last_publish = Some(Instant::now());
         }

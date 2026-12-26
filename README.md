@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/transfers.png" alt="Передачи" width="860">
+  <img src="docs/promo/hero.jpg" alt="qBitLocal" width="900">
 </p>
 
 Прямая передача больших файлов между компьютерами и постоянные комнаты для обмена файлами — без торрент-трекеров, облаков и регистрации. Windows 10/11, один установщик, никаких сторонних программ.
@@ -21,13 +21,16 @@
 
 ## Скриншоты
 
+<p align="center"><img src="docs/promo/stack.jpg" alt="Раздачи, рой и комнаты" width="900"></p>
+<p align="center"><img src="docs/promo/duo.jpg" alt="Тёмная и светлая тема" width="900"></p>
+
 | Раздача и получатели | Комната: чат и файлы |
 |---|---|
 | <img src="docs/screenshots/share-detail.png" alt="Детали раздачи"> | <img src="docs/screenshots/room.png" alt="Комната"> |
 | **Настройки** | **Светлая тема** |
 | <img src="docs/screenshots/settings.png" alt="Настройки"> | <img src="docs/screenshots/transfers-light.png" alt="Светлая тема"> |
 
-<sub>Скриншоты сделаны на демонстрационных данных.</sub>
+<sub>Скриншоты сделаны на демонстрационных данных. Промо-кадры собираются из них страницей <a href="docs/promo/scene.html">docs/promo/scene.html</a> (сцены <code>#hero</code>, <code>#stack</code>, <code>#duo</code>, окно 1600×900).</sub>
 
 ## Установка
 

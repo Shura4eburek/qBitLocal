@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@500;700;800&display=swap');
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1600px; height: 900px; overflow: hidden; background: #07080d; }
+  body { font-family: Inter, 'Segoe UI', sans-serif; color: #eef0ff; }
+  .scene { position: absolute; inset: 0; display: none; overflow: hidden; }
+  .scene.on { display: block; }
+
+  /* Background: deep navy, accent glows, faint grid with depth */
+  .bg { position: absolute; inset: 0;
+    background:
+      radial-gradient(900px 600px at 78% 40%, rgba(108, 99, 255, .38), transparent 60%),
+      radial-gradient(700px 500px at 18% 85%, rgba(34, 197, 94, .14), transparent 60%),
+      radial-gradient(600px 420px at 95% 95%, rgba(236, 72, 153, .16), transparent 60%),
+      linear-gradient(160deg, #0b0d18 0%, #07080d 55%, #0a0b14 100%); }
+  .grid { position: absolute; left: -20%; right: -20%; bottom: -35%; height: 80%;
+    background-image:
+      linear-gradient(rgba(140, 150, 255, .10) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(140, 150, 255, .10) 1px, transparent 1px);
+    background-size: 64px 64px;
+    transform: perspective(700px) rotateX(62deg);
+    mask-image: linear-gradient(to top, rgba(0,0,0,.9), transparent 75%); }
+  .noise { position: absolute; inset: 0; opacity: .05; mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>"); }
+
+  /* 3D stage */
+  .stage { position: absolute; inset: 0; perspective: 2200px; perspective-origin: 60% 45%; }
+  .card { position: absolute; width: 1280px; height: 800px; border-radius: 18px; overflow: hidden;
+    transform-style: preserve-3d;
+    box-shadow:
+      0 0 0 1px rgba(255,255,255,.10),
+      0 2px 0 0 rgba(255,255,255,.08) inset,
+      0 40px 80px -20px rgba(0,0,0,.75),
+      0 80px 160px -40px rgba(70, 60, 200, .45); }
+  .card img { display: block; width: 100%; height: 100%; }
+  /* Glass sheen across each panel */
+  .card::after { content: ''; position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(115deg, rgba(255,255,255,.14) 0%, rgba(255,255,255,.03) 28%, transparent 45%, transparent 70%, rgba(120,110,255,.10) 100%); }
+  /* Window chrome strip */
+  .card .bar { position: absolute; top: 0; left: 0; right: 0; height: 0; }
+
+  /* Copy */
+  .copy { position: absolute; left: 96px; top: 250px; width: 520px; z-index: 5; }
+  .badge { display: inline-flex; gap: 8px; align-items: center; padding: 7px 14px; border-radius: 999px;
+    background: rgba(108, 99, 255, .16); border: 1px solid rgba(140, 130, 255, .35);
+    font-size: 15px; font-weight: 600; color: #c7c4ff; letter-spacing: .02em; }
+  .badge i { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 12px #22c55e; }
+  h1 { margin-top: 26px; font-size: 92px; line-height: .95; font-weight: 800; letter-spacing: -.035em;
+    background: linear-gradient(180deg, #ffffff 0%, #c9ccff 100%); -webkit-background-clip: text; color: transparent; }
+  .tag { margin-top: 22px; font-size: 27px; line-height: 1.35; font-weight: 500; color: #a9adcf; }
+  .pills { margin-top: 34px; display: flex; flex-wrap: wrap; gap: 10px; }
+  .pills span { padding: 9px 15px; border-radius: 12px; font-size: 16px; font-weight: 600; color: #dfe1ff;
+    background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.10); }
+
+  /* Groups share one rotation; cards are placed inside it in depth (preserve-3d). */
+  .group { position: absolute; width: 1280px; height: 800px; transform-style: preserve-3d; }
+  .group .card { left: 0; top: 0; }
+
+  /* Scene 1: hero — copy left, three panels fanned in depth on the right */
+  #hero .group { left: 1090px; top: 500px; margin: -400px 0 0 -640px;
+    transform: rotateY(-26deg) rotateX(12deg) rotateZ(2deg) scale(.5); }
+  #hero .c1 { transform: translate3d(200px, -420px, -460px); filter: brightness(.62) saturate(.85); }
+  #hero .c2 { transform: translate3d(100px, -210px, -230px); filter: brightness(.8); }
+  #hero .c3 { transform: translate3d(0, 0, 0); }
+
+  /* Scene 2: stack — floating isometric cascade */
+  #stack .stage { perspective: 2600px; perspective-origin: 50% 20%; }
+  #stack .group { left: 900px; top: 455px; margin: -400px 0 0 -640px;
+    transform: rotateX(52deg) rotateZ(-32deg) scale(.42); }
+  #stack .c1 { transform: translate3d(-520px, -20px, 0); filter: brightness(.7); }
+  #stack .c2 { transform: translate3d(-260px, -10px, 160px); filter: brightness(.85); }
+  #stack .c3 { transform: translate3d(0, 0, 320px); }
+  #stack .title { position: absolute; left: 0; right: 0; bottom: 64px; text-align: center; z-index: 5; }
+  #stack .title h2 { font-size: 54px; font-weight: 800; letter-spacing: -.03em; }
+  #stack .title p { margin-top: 10px; font-size: 22px; color: #a9adcf; font-weight: 500; }
+
+  /* Scene 3: duo — dark and light, angled towards the viewer like an open book */
+  #duo .stage { perspective: 1800px; perspective-origin: 50% 40%; }
+  #duo .g1 { left: 455px; top: 390px; margin: -400px 0 0 -640px; transform: rotateY(24deg) rotateX(6deg) scale(.47); }
+  #duo .g2 { left: 1145px; top: 390px; margin: -400px 0 0 -640px; transform: rotateY(-24deg) rotateX(6deg) scale(.47); }
+  #duo .title { position: absolute; left: 0; right: 0; bottom: 64px; text-align: center; z-index: 5; }
+  #duo .title h2 { font-size: 50px; font-weight: 800; letter-spacing: -.03em; }
+  #duo .title p { margin-top: 10px; font-size: 22px; color: #a9adcf; font-weight: 500; }
+
+  /* Floor reflection under panels */
+  .reflect { -webkit-box-reflect: below 18px linear-gradient(transparent 70%, rgba(255,255,255,.10)); }
+</style>
+</head>
+<body>
+
+<section class="scene" id="hero">
+  <div class="bg"></div><div class="grid"></div>
+  <div class="copy">
+    <span class="badge"><i></i>P2P · без серверов</span>
+    <h1>qBitLocal</h1>
+    <p class="tag">Большие файлы напрямую между компьютерами. Комнаты с чатом. Без облаков и регистрации.</p>
+    <div class="pills"><span>Сотни ГБ</span><span>Докачка</span><span>BLAKE3</span><span>Рой</span><span>Шифрование</span></div>
+  </div>
+  <div class="stage"><div class="group">
+    <div class="card c1"><img src="../screenshots/settings.png"></div>
+    <div class="card c2"><img src="../screenshots/room.png"></div>
+    <div class="card c3"><img src="../screenshots/transfers.png"></div>
+  </div></div>
+  <div class="noise"></div>
+</section>
+
+<section class="scene" id="stack">
+  <div class="bg"></div><div class="grid"></div>
+  <div class="stage"><div class="group">
+    <div class="card c1"><img src="../screenshots/room.png"></div>
+    <div class="card c2"><img src="../screenshots/share-detail.png"></div>
+    <div class="card c3"><img src="../screenshots/transfers.png"></div>
+  </div></div>
+  <div class="title"><h2>Раздачи, рой и комнаты в одном окне</h2><p>Напрямую через NAT или через relay — трафик зашифрован end-to-end</p></div>
+  <div class="noise"></div>
+</section>
+
+<section class="scene" id="duo">
+  <div class="bg"></div><div class="grid"></div>
+  <div class="stage">
+    <div class="group g1"><div class="card reflect"><img src="../screenshots/transfers.png"></div></div>
+    <div class="group g2"><div class="card reflect"><img src="../screenshots/transfers-light.png"></div></div>
+  </div>
+  <div class="title"><h2>Тёмная и светлая тема</h2><p>Русский и английский интерфейс · автозапуск в трей · свой relay</p></div>
+  <div class="noise"></div>
+</section>
+
+<script>
+  const id = (location.hash || '#hero').slice(1);
+  document.getElementById(id).classList.add('on');
+</script>
+</body>
+</html>

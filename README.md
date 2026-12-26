@@ -21,9 +21,9 @@
 
 ## Скриншоты
 
-<p align="center"><img src="docs/promo/explode.jpg" alt="Окно, разобранное на слои" width="900"></p>
-<p align="center"><img src="docs/promo/stack.jpg" alt="Раздачи, рой и комнаты" width="900"></p>
-<p align="center"><img src="docs/promo/duo.jpg" alt="Тёмная и светлая тема" width="900"></p>
+<p align="center"><img src="docs/promo/focus.jpg" alt="Участники раздачи" width="900"></p>
+<p align="center"><img src="docs/promo/macro.jpg" alt="Передачи крупным планом" width="900"></p>
+<p align="center"><img src="docs/promo/light.jpg" alt="Комнаты в светлой теме" width="900"></p>
 
 | Раздача и получатели | Комната: чат и файлы |
 |---|---|
@@ -31,7 +31,7 @@
 | **Настройки** | **Светлая тема** |
 | <img src="docs/screenshots/settings.png" alt="Настройки"> | <img src="docs/screenshots/transfers-light.png" alt="Светлая тема"> |
 
-<sub>Скриншоты сделаны на демонстрационных данных. Промо-кадры собираются из них страницей <a href="docs/promo/scene.html">docs/promo/scene.html</a> (сцены <code>#hero</code>, <code>#explode</code>, <code>#stack</code>, <code>#duo</code>, окно 1600×900).</sub>
+<sub>Скриншоты сделаны на демонстрационных данных. Промо-кадры собираются из них страницами <a href="docs/promo/scene.html">scene.html</a> (<code>#hero</code>) и <a href="docs/promo/scene2.html">scene2.html</a> (<code>#focus</code>, <code>#macro</code>, <code>#light</code>), окно 1600×900.</sub>
 
 ## Установка
 

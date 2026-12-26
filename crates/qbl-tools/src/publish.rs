@@ -1,5 +1,5 @@
-//! `qbl-publish`: key, channel and release publishing of an update channel
-//! (specs/002-update-channel/contracts/cli.md).
+//! `qbl-publish`: key, channel, release and document publishing of an update channel
+//! (specs/002-update-channel/contracts/cli.md, specs/003-channel-docs-blobs/contracts/cli.md).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -78,6 +78,36 @@ enum Cmd {
         #[arg(long)]
         linger: bool,
     },
+    /// Publishes a file as the signed document `kind` (≤ 4 MiB).
+    Doc {
+        kind: String,
+        file: PathBuf,
+        #[arg(long)]
+        channel: String,
+        #[arg(long, default_value = "publisher.key")]
+        key: PathBuf,
+        /// Explicit seq (default: one above the highest known).
+        #[arg(long)]
+        seq: Option<u64>,
+        /// Give up waiting for another node to hold the document after this long.
+        #[arg(long, value_parser = parse_duration)]
+        wait_timeout: Option<Duration>,
+        /// Keep serving after the first copy until Ctrl-C.
+        #[arg(long)]
+        linger: bool,
+    },
+    /// Documents of the channel: kind, current seq, how many online members hold it.
+    DocStatus {
+        #[arg(long)]
+        channel: String,
+        #[arg(long, default_value = "publisher.key")]
+        key: PathBuf,
+    },
+    /// Prints `blake3 size path` of files (to write a catalog).
+    Hash {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Online members, the latest version and who holds each version completely.
     Status {
         #[arg(long)]
@@ -152,6 +182,30 @@ fn run(cli: Cli) -> Result<(), Failure> {
             };
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(publish(&cli.common, &channel, &key, req, wait_timeout, linger))
+        }
+        Cmd::Doc { kind, file, channel, key, seq, wait_timeout, linger } => {
+            init_logging(&cli.common.log_level, None)?;
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(doc(&cli.common, &channel, &key, &kind, &file, seq, wait_timeout, linger))
+        }
+        Cmd::DocStatus { channel, key } => {
+            init_logging(&cli.common.log_level, None)?;
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(doc_status(&cli.common, &channel, &key))
+        }
+        Cmd::Hash { files } => {
+            for f in files {
+                let file = std::fs::File::open(&f).map_err(|e| Failure::usage(format!("{}: {e}", f.display())))?;
+                let mut h = blake3::Hasher::new();
+                let size = h.update_reader(file)?.count();
+                let hash = h.finalize();
+                if cli.common.json {
+                    println!("{}", serde_json::json!({ "blake3": hash.to_hex().to_string(), "size": size, "path": f }));
+                } else {
+                    println!("{}  {size}  {}", hash.to_hex(), f.display());
+                }
+            }
+            Ok(())
         }
         Cmd::Status { channel, key } => {
             init_logging(&cli.common.log_level, None)?;
@@ -271,6 +325,119 @@ async fn publish(
     .await;
     ch.close().await;
     result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn doc(
+    common: &Common,
+    channel: &str,
+    key_path: &PathBuf,
+    kind: &str,
+    file: &PathBuf,
+    seq: Option<u64>,
+    wait_timeout: Option<Duration>,
+    linger: bool,
+) -> Result<(), Failure> {
+    const MAX: u64 = qbl_core::channel::doc::MAX_DOC_BYTES;
+    let key = load_key(key_path)?;
+    let size = std::fs::metadata(file)
+        .map_err(|e| Failure::usage(format!("{}: {e}", file.display())))?
+        .len();
+    if size > MAX {
+        return Err(Failure {
+            code: qbl_tools::common::Exit::Check,
+            message: format!(
+                "{} is {size} bytes, a document is at most {MAX}: put the file in `qbl-seed --blobs <dir>`                  and refer to its hash (qbl-publish hash) from the document",
+                file.display()
+            ),
+        });
+    }
+    let content = std::fs::read(file)?;
+    let ch = open(common, channel, &key).await?;
+    let result = async {
+        let answered = ch.refresh(Duration::from_secs(30)).await.is_ok();
+        // Headers pulled by the refresh reach the channel through its queue.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !answered && seq.is_none() && ch.document_seq(kind).is_none() && !ch.published_doc_seq(kind).await {
+            return Err(Failure::usage(
+                "nobody of the channel answered and this PC has not published this kind: give --seq",
+            ));
+        }
+        let out = ch.publish_doc(&key, kind, content, seq).await?;
+        if out.published {
+            eprintln!("doc: {} seq={} blake3={}", out.kind, out.seq, out.blake3.to_hex());
+        } else {
+            eprintln!("doc: {} seq={} already published, serving again", out.kind, out.seq);
+        }
+        eprintln!("waiting for another node to hold it…");
+        let replicated = tokio::select! {
+            r = ch.wait_doc_replicated(kind, out.seq, wait_timeout) => r,
+            _ = tokio::signal::ctrl_c() => {
+                return Err(Failure {
+                    code: qbl_tools::common::Exit::Network,
+                    message: "interrupted: no other node holds the document yet".into(),
+                });
+            }
+        };
+        let peer = replicated.map_err(|_| Failure {
+            code: qbl_tools::common::Exit::Network,
+            message: "timeout: no other node holds the document yet".into(),
+        })?;
+        if common.json {
+            println!(
+                "{}",
+                serde_json::json!({ "kind": out.kind, "seq": out.seq, "blake3": out.blake3.to_hex().to_string(), "replicated": peer.to_string() })
+            );
+        } else {
+            println!("doc: {} seq={} blake3={}", out.kind, out.seq, out.blake3.to_hex());
+            println!("replicated: {peer}");
+        }
+        if linger {
+            eprintln!("serving until Ctrl-C…");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        Ok(())
+    }
+    .await;
+    ch.close().await;
+    result
+}
+
+async fn doc_status(common: &Common, channel: &str, key_path: &PathBuf) -> Result<(), Failure> {
+    let key = load_key(key_path)?;
+    let ch = open(common, channel, &key).await?;
+    let refreshed = ch.refresh(Duration::from_secs(20)).await;
+    // Announcements arrive with the presence of the members.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let rows: Vec<(String, u64, usize)> = ch
+        .document_kinds()
+        .into_iter()
+        .filter_map(|k| {
+            let seq = ch.document_seq(&k)?;
+            let n = ch.doc_holders(&k, seq).len();
+            Some((k, seq, n))
+        })
+        .collect();
+    if common.json {
+        let list: Vec<_> = rows
+            .iter()
+            .map(|(k, s, n)| serde_json::json!({ "kind": k, "seq": s, "holders": n }))
+            .collect();
+        println!("{}", serde_json::json!({ "online": ch.sources(), "docs": list }));
+    } else {
+        println!("online: {}", ch.sources());
+        if refreshed.is_err() {
+            println!("(nobody answered)");
+        }
+        for (k, s, n) in &rows {
+            println!("{k}  seq={s}  holders: {n}");
+        }
+        if rows.is_empty() {
+            println!("no documents");
+        }
+    }
+    ch.close().await;
+    Ok(())
 }
 
 async fn status(common: &Common, channel: &str, key_path: &PathBuf) -> Result<(), Failure> {

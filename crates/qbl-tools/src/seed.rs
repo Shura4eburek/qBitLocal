@@ -1,5 +1,7 @@
 //! `qbl-seed`: headless seed node of an update channel (specs/002-update-channel,
-//! contracts/cli.md, research R7).
+//! contracts/cli.md, research R7). It also keeps and serves the current documents of the
+//! channel and, with `--blobs <dir>`, mirrors every file of the directories
+//! (specs/003-channel-docs-blobs).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -60,6 +62,9 @@ enum Cmd {
         keep: Option<u8>,
         #[arg(long)]
         log_file: Option<PathBuf>,
+        /// Mirror: serve every file of this directory by hash (repeatable).
+        #[arg(long)]
+        blobs: Vec<PathBuf>,
     },
     /// Prints the state of the local running seed (from its status file).
     Status,
@@ -92,6 +97,9 @@ struct SeedFile {
     log_file: Option<String>,
     #[serde(default)]
     bootstrap: Vec<String>,
+    /// Mirror directories (`--blobs`).
+    #[serde(default)]
+    blobs: Vec<String>,
 }
 
 /// Settings after merging seed.toml with the flags.
@@ -103,6 +111,7 @@ struct Settings {
     relay: RelayChoice,
     log_file: PathBuf,
     bootstrap: Vec<EndpointId>,
+    blobs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -145,9 +154,10 @@ fn dispatch(cli: Cli) -> Result<(), Failure> {
             publisher,
             keep,
             log_file,
+            blobs,
         } => {
             let file = load_file(cli.common.config.as_deref())?;
-            let s = settings(&cli.common, file, channel, publisher, keep, log_file)?;
+            let s = settings(&cli.common, file, channel, publisher, keep, log_file, blobs)?;
             std::fs::create_dir_all(&s.data_dir)?;
             if let Some(dir) = s.log_file.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -212,6 +222,7 @@ fn settings(
     publisher: Option<String>,
     keep: Option<u8>,
     log_file: Option<PathBuf>,
+    blobs: Vec<PathBuf>,
 ) -> Result<Settings, Failure> {
     let data_dir = data_dir(common, &file);
     let channel = channel
@@ -237,6 +248,16 @@ fn settings(
                 .map_err(|e| Failure::usage(format!("bootstrap {b}: {e}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let blobs: Vec<PathBuf> = if blobs.is_empty() {
+        file.blobs.iter().map(|b| expand_home(b)).collect()
+    } else {
+        blobs
+    };
+    for dir in &blobs {
+        if !dir.is_dir() {
+            return Err(Failure::usage(format!("--blobs {}: not a directory", dir.display())));
+        }
+    }
     Ok(Settings {
         channel,
         publisher,
@@ -245,6 +266,7 @@ fn settings(
         relay,
         log_file,
         bootstrap,
+        blobs,
     })
 }
 
@@ -260,7 +282,17 @@ async fn run(s: Settings) -> Result<(), Failure> {
     opts.relay = s.relay;
     opts.keep = s.keep;
     opts.bootstrap = s.bootstrap;
+    opts.mirror = !s.blobs.is_empty();
     let ch = Channel::open(&s.channel, &s.publisher, opts).await?;
+    for dir in &s.blobs {
+        match ch.provide_all(dir).await {
+            Ok(r) => tracing::info!(dir = %dir.display(), files = r.files, bytes = r.bytes, "blobs.mirror"),
+            Err(e) => {
+                ch.close().await;
+                return Err(Failure::usage(format!("--blobs {}: {e}", dir.display())));
+            }
+        }
+    }
     let started_at = now_secs();
     tracing::info!(
         channel = %s.channel,
@@ -298,8 +330,14 @@ async fn run(s: Settings) -> Result<(), Failure> {
             }
             _ = summary_tick.tick() => {
                 let versions: Vec<String> = ch.versions().iter().map(|m| m.version.to_string()).collect();
+                let docs: Vec<String> = ch
+                    .document_kinds()
+                    .into_iter()
+                    .filter_map(|k| ch.document_seq(&k).map(|s| format!("{k}:{s}")))
+                    .collect();
                 tracing::info!(
                     versions = %versions.join(","),
+                    docs = %docs.join(","),
                     peers = ch.sources(),
                     online = ch.node().net_status().online,
                     "summary"
@@ -508,7 +546,7 @@ bootstrap = []
 "#,
         )
         .unwrap();
-        let s = settings(&common(), file, Some("flag-channel".into()), None, Some(2), None).unwrap();
+        let s = settings(&common(), file, Some("flag-channel".into()), None, Some(2), None, vec![]).unwrap();
         assert_eq!(s.channel, "flag-channel");
         assert_eq!(s.publisher, "file-pk");
         assert_eq!(s.keep, 2);
@@ -520,7 +558,7 @@ bootstrap = []
     #[test]
     fn unknown_keys_and_missing_channel_are_usage_errors() {
         assert!(toml::from_str::<SeedFile>("chanel = \"x\"").is_err());
-        let e = settings(&common(), SeedFile::default(), None, Some("pk".into()), None, None).err().unwrap();
+        let e = settings(&common(), SeedFile::default(), None, Some("pk".into()), None, None, vec![]).err().unwrap();
         assert_eq!(e.code, Exit::Usage);
     }
 

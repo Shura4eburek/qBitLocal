@@ -41,12 +41,15 @@ impl From<ChannelError> for Failure {
         let code = match &e {
             ChannelError::InvalidChannelId
             | ChannelError::InvalidPublisherKey
-            | ChannelError::InvalidManifest(_) => Exit::Usage,
+            | ChannelError::InvalidManifest(_)
+            | ChannelError::InvalidKind => Exit::Usage,
             ChannelError::NoSources | ChannelError::Network(_) | ChannelError::Cancelled => Exit::Network,
             ChannelError::BadSignature(_)
             | ChannelError::HashMismatch
             | ChannelError::VersionNotGreater { .. }
-            | ChannelError::VersionConflict(_) => Exit::Check,
+            | ChannelError::VersionConflict(_)
+            | ChannelError::DocTooLarge { .. }
+            | ChannelError::SeqNotGreater { .. } => Exit::Check,
             ChannelError::DiskFull { .. } => Exit::Disk,
             ChannelError::Io(_) => Exit::Disk,
         };

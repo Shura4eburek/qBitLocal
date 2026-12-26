@@ -391,6 +391,7 @@ impl Node {
             identity.nickname.clone(),
             rendezvous.clone(),
         );
+        provider.set_online_check(rooms.online_check());
         let backend: Arc<dyn room::sync::SyncBackend> = rooms.shared.clone();
         let _ = sync_backend.0.set(backend);
 

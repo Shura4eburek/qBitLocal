@@ -2,8 +2,17 @@
 //! by the publisher. The archive of a release is a one-file share; downloads go through
 //! the cache of the channel and a copy is placed at the destination after a BLAKE3 check.
 //!
-//! Contract: specs/002-update-channel/contracts/embed-api.md.
+//! 003 adds signed documents (`document`, `ChannelEvent::Document`) and files by hash
+//! (`fetch_blob`, `provide`): specs/003-channel-docs-blobs.
+//!
+//! Contracts: specs/002-update-channel/contracts/embed-api.md,
+//! specs/003-channel-docs-blobs/contracts/embed-api.md.
 
+pub mod announce;
+mod blob;
+pub mod doc;
+mod docs;
+mod http;
 pub mod manifest;
 mod publish;
 mod release;
@@ -19,8 +28,11 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use self::manifest::{PublisherPub, PublisherSecret, SignedManifest};
-pub use self::publish::{PublishOutcome, PublishRequest};
+pub use self::blob::{BlobProgress, BlobSource, ProvideReport};
+pub use self::publish::{DocOutcome, PublishOutcome, PublishRequest};
+pub use iroh_blobs::Hash;
 pub use self::release::DownloadProgress;
+use crate::room::ChannelIn;
 use crate::room::event::{Body, SignedEvent, Unsigned};
 use crate::room::id::RoomSecret;
 pub use crate::store::ChannelRole;
@@ -49,6 +61,10 @@ pub struct ChannelOptions {
     pub role: ChannelRole,
     /// Known members to try besides the rendezvous record.
     pub bootstrap: Vec<EndpointId>,
+    /// Announce this node as a mirror: `fetch_blob` of the others asks mirrors first.
+    pub mirror: bool,
+    /// Re-scan interval of directories given to `provide` / `provide_all`.
+    pub rescan_every: Duration,
 }
 
 impl ChannelOptions {
@@ -62,6 +78,8 @@ impl ChannelOptions {
             source_timeout: Duration::from_secs(120),
             role: ChannelRole::Client,
             bootstrap: Vec::new(),
+            mirror: false,
+            rescan_every: blob::RESCAN_EVERY,
         }
     }
 
@@ -103,11 +121,14 @@ pub enum ReleaseState {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ChannelEvent {
     /// A valid manifest with a version above every version seen before.
     NewVersion(Manifest),
     Sources { count: u32 },
     ReleaseState { version: semver::Version, state: ReleaseState },
+    /// A new current document of `kind` (content downloaded and checked).
+    Document { kind: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -136,6 +157,12 @@ pub enum ChannelError {
     Io(#[from] std::io::Error),
     #[error("network: {0}")]
     Network(String),
+    #[error("document of {size} bytes is above 4 MiB")]
+    DocTooLarge { size: u64 },
+    #[error("document {kind}: seq {seq} is not above the latest {latest}")]
+    SeqNotGreater { kind: String, seq: u64, latest: u64 },
+    #[error("invalid document kind (1..=32 of [a-z0-9._-])")]
+    InvalidKind,
 }
 
 impl From<CoreError> for ChannelError {
@@ -233,6 +260,8 @@ pub(crate) struct Shared {
     first_events: Mutex<Option<broadcast::Receiver<ChannelEvent>>>,
     cancels: Mutex<HashMap<[u8; 32], CancellationToken>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Documents and blobs (003).
+    ext: blob::Ext,
 }
 
 /// An open update channel. Cheap to clone.
@@ -331,11 +360,19 @@ impl Channel {
             first_events: Mutex::new(Some(first)),
             cancels: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
+            ext: blob::Ext::default(),
         });
         let channel = Channel { shared };
+        channel
+            .shared
+            .ext
+            .mirror
+            .store(channel.shared.opts.mirror, std::sync::atomic::Ordering::Relaxed);
         for signed in channel.shared.node.inner.rooms.channel_manifests(&room) {
             channel.on_manifest(signed, false);
         }
+        channel.load_docs().await;
+        channel.push_announce(false).await;
         channel.spawn_loop(rx);
         channel.resume_cached().await;
         Ok(channel)
@@ -478,7 +515,7 @@ impl Channel {
         }
     }
 
-    fn spawn_loop(&self, mut rx: mpsc::UnboundedReceiver<SignedManifest>) {
+    fn spawn_loop(&self, mut rx: mpsc::UnboundedReceiver<ChannelIn>) {
         let this = self.clone();
         let cancel = self.shared.node.inner.cancel.clone();
         let task = tokio::spawn(async move {
@@ -488,7 +525,8 @@ impl Channel {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     m = rx.recv() => match m {
-                        Some(signed) => this.on_manifest(signed, true),
+                        Some(ChannelIn::Release(signed)) => this.on_manifest(signed, true),
+                        Some(ChannelIn::Doc { doc, from }) => this.on_doc(doc, Some(from)),
                         None => break,
                     },
                     _ = tick.tick() => {
@@ -499,6 +537,7 @@ impl Channel {
                             let _ = this.shared.events.send(ChannelEvent::Sources { count });
                         }
                         this.feed_swarm(&online).await;
+                        this.retry_docs();
                     }
                 }
             }
@@ -556,6 +595,8 @@ impl Channel {
             token.cancel();
         }
         self.stop_serving().await;
+        self.stop_dirs();
+        self.stop_docs();
         self.shared.node.inner.rooms.close_channel(&self.shared.room);
         if self.shared.own_node {
             self.shared.node.shutdown().await;

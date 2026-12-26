@@ -318,6 +318,18 @@ impl Default for ConnLimits {
     }
 }
 
+/// A raw blob served to the members of update channels.
+struct Provided {
+    /// Channel rooms (`RoomSecret::channel_room`) that serve it.
+    channels: HashSet<[u8; 16]>,
+    /// Source file imported by reference; `None` = the bytes live in the store.
+    file: Option<FileStamp>,
+    last_check: Instant,
+}
+
+/// Whether a peer is online in a channel room.
+pub(crate) type OnlineCheck = Box<dyn Fn(&[u8; 16], &EndpointId) -> bool + Send + Sync>;
+
 /// Outcome of a blob request check.
 enum Verdict {
     Serve,
@@ -350,6 +362,8 @@ struct State {
     stopped: HashSet<Hash>,
     /// Bytes sent per (peer, share).
     sent_by: HashMap<(EndpointId, Hash), u64>,
+    /// Raw blobs of update channels (specs/003-channel-docs-blobs research R4).
+    provided: HashMap<Hash, Provided>,
     /// (bytes the peer had at hello, `sent_by` at that moment).
     peer_base: HashMap<(EndpointId, Hash), (u64, u64)>,
 }
@@ -374,6 +388,8 @@ pub(crate) struct Provider {
     progress: ProgressBatcher,
     /// Global upload limit, applied on every chunk the provider sends.
     pub(crate) upload: Arc<crate::limits::RateLimiter>,
+    /// Set by the node once the rooms exist.
+    online: std::sync::OnceLock<OnlineCheck>,
 }
 
 impl Provider {
@@ -385,7 +401,97 @@ impl Provider {
             bus,
             progress,
             upload: Arc::default(),
+            online: std::sync::OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_online_check(&self, check: OnlineCheck) {
+        let _ = self.online.set(check);
+    }
+
+    /// Serves `hash` to the online members of the channel room `channel`. `file` = the
+    /// source of a blob imported by reference (re-checked before serving).
+    pub(crate) fn provide_blob(&self, hash: Hash, channel: [u8; 16], file: Option<(PathBuf, u64, u128)>) {
+        let mut st = self.lock();
+        let p = st.provided.entry(hash).or_insert_with(|| Provided {
+            channels: HashSet::new(),
+            file: None,
+            last_check: Instant::now(),
+        });
+        p.channels.insert(channel);
+        if let Some((path, size, mtime_ns)) = file {
+            p.file = Some(FileStamp {
+                name: path.to_string_lossy().into_owned(),
+                path,
+                size,
+                mtime_ns,
+            });
+        }
+    }
+
+    /// Stops serving `hash` for `channel` (for every channel if `None`).
+    pub(crate) fn unprovide_blob(&self, hash: &Hash, channel: Option<&[u8; 16]>) {
+        let mut st = self.lock();
+        let empty = match (st.provided.get_mut(hash), channel) {
+            (Some(p), Some(c)) => {
+                p.channels.remove(c);
+                p.channels.is_empty()
+            }
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if empty {
+            st.provided.remove(hash);
+        }
+    }
+
+    /// A request for a channel blob: the peer must be online in one of its channels.
+    async fn authorize_channel(&self, conn: u64, request: u64, hash: Hash) -> Verdict {
+        let (peer, channels, recheck) = {
+            let mut st = self.lock();
+            let peer = st.conns.get(&conn).and_then(|c| c.peer);
+            let Some(p) = st.provided.get_mut(&hash) else {
+                return Verdict::Denied;
+            };
+            let recheck = match &p.file {
+                Some(f) if p.last_check.elapsed() >= RECHECK_EVERY => {
+                    p.last_check = Instant::now();
+                    Some(f.clone())
+                }
+                _ => None,
+            };
+            (peer, p.channels.clone(), recheck)
+        };
+        let Some(peer) = peer else { return Verdict::Denied };
+        let member = self
+            .online
+            .get()
+            .is_some_and(|online| channels.iter().any(|c| online(c, &peer)));
+        if !member {
+            return Verdict::Denied;
+        }
+        if let Some(stamp) = recheck {
+            let verdict = blocking(move || Ok(check_stamps(&[stamp])))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            if let Err(reason) = verdict {
+                tracing::info!(%hash, reason, "blob.source.changed");
+                self.unprovide_blob(&hash, None);
+                return Verdict::Denied;
+            }
+        }
+        let mut st = self.lock();
+        let active = st.active_peers(hash);
+        let max = st.limits.max_peers_per_share;
+        if !st.gate.may_request(hash, peer, &active, max, Instant::now()) {
+            return Verdict::Busy;
+        }
+        st.gate.activated(hash, peer);
+        if let Some(c) = st.conns.get_mut(&conn) {
+            c.last_active = Instant::now();
+        }
+        st.requests.insert((conn, request), hash);
+        Verdict::Serve
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -637,6 +743,16 @@ impl Provider {
 
     /// Decides whether a request for `hash` is served and remembers it for statistics.
     async fn authorize(&self, conn: u64, request: u64, hash: Hash) -> Verdict {
+        let channel_blob = {
+            let st = self.lock();
+            st.provided.contains_key(&hash)
+                && !st.shares.contains_key(&hash)
+                && !st.partial.contains_key(&hash)
+                && !st.members.contains_key(&hash)
+        };
+        if channel_blob {
+            return self.authorize_channel(conn, request, hash).await;
+        }
         let (root, recheck) = {
             let mut st = self.lock();
             let partial = !st.shares.contains_key(&hash) && st.partial.contains_key(&hash);

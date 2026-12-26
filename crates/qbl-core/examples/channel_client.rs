@@ -4,6 +4,10 @@
 //! cargo run -p qbl-core --example channel_client -- \
 //!   --channel <ID> --publisher <qblpk1…> --data-dir <path> --dest <file> \
 //!   [--relay default|disabled|<url>] [--verify-only]
+//! cargo run -p qbl-core --example channel_client -- doc --channel <ID> --publisher <qblpk1…> \
+//!   --data-dir <path> --kind <kind>
+//! cargo run -p qbl-core --example channel_client -- fetch --channel <ID> --publisher <qblpk1…> \
+//!   --data-dir <path> --hash <blake3> --size <bytes> --dest <file> [--url <url>]…
 //! ```
 
 use std::fs::File;
@@ -131,6 +135,8 @@ fn print_event(event: &ChannelEvent) {
         ChannelEvent::ReleaseState { version, state } => {
             println!("event: ReleaseState version={version} state={state:?}");
         }
+        ChannelEvent::Document { kind } => println!("event: Document kind={kind}"),
+        other => println!("event: {other:?}"),
     }
 }
 
@@ -316,7 +322,134 @@ async fn run(args: Args) -> Result<(), String> {
     result
 }
 
+/// `doc` / `fetch` subcommands (specs/003-channel-docs-blobs quickstart).
+struct SubArgs {
+    mode: String,
+    channel: String,
+    publisher: String,
+    data_dir: PathBuf,
+    relay: RelayChoice,
+    kind: Option<String>,
+    hash: Option<qbl_core::channel::Hash>,
+    size: Option<u64>,
+    dest: Option<PathBuf>,
+    urls: Vec<String>,
+}
+
+fn parse_sub(mode: String, iter: impl Iterator<Item = String>) -> Result<SubArgs, String> {
+    let mut it = iter;
+    let (mut channel, mut publisher, mut data_dir) = (None, None, None);
+    let mut a = SubArgs {
+        mode,
+        channel: String::new(),
+        publisher: String::new(),
+        data_dir: PathBuf::new(),
+        relay: RelayChoice::Default,
+        kind: None,
+        hash: None,
+        size: None,
+        dest: None,
+        urls: Vec::new(),
+    };
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f.to_owned(), Some(v.to_owned())),
+            None => (arg.clone(), None),
+        };
+        let v = take_value(&flag, inline, &mut it)?;
+        match flag.as_str() {
+            "--channel" => channel = Some(v),
+            "--publisher" => publisher = Some(v),
+            "--data-dir" => data_dir = Some(PathBuf::from(v)),
+            "--relay" => a.relay = parse_relay(&v)?,
+            "--kind" => a.kind = Some(v),
+            "--hash" => a.hash = Some(v.parse().map_err(|e| format!("--hash: {e}"))?),
+            "--size" => a.size = Some(v.parse().map_err(|e| format!("--size: {e}"))?),
+            "--dest" => a.dest = Some(PathBuf::from(v)),
+            "--url" => a.urls.push(v),
+            _ => return Err(format!("unknown argument: {flag}")),
+        }
+    }
+    a.channel = channel.ok_or("missing --channel")?;
+    a.publisher = publisher.ok_or("missing --publisher")?;
+    a.data_dir = data_dir.ok_or("missing --data-dir")?;
+    Ok(a)
+}
+
+async fn run_sub(a: SubArgs) -> Result<(), String> {
+    let mut opts = ChannelOptions::new(&a.data_dir);
+    opts.relay = a.relay.clone();
+    let channel = Channel::open(&a.channel, &a.publisher, opts).await.map_err(|e| e.to_string())?;
+    let mut events = channel.subscribe();
+    let _ = channel.refresh(REFRESH_TIMEOUT).await;
+    let result = match a.mode.as_str() {
+        "doc" => {
+            let kind = a.kind.clone().ok_or("missing --kind")?;
+            let show = |c: &Channel| match (c.document_seq(&kind), c.document(&kind)) {
+                (Some(seq), Some(body)) => println!("doc {kind} seq={seq}\n{}", String::from_utf8_lossy(&body)),
+                _ => println!("doc {kind}: none"),
+            };
+            show(&channel);
+            println!("waiting for Document events (Ctrl-C to stop)...");
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break Ok(()),
+                    ev = events.recv() => match ev {
+                        Ok(ev) => {
+                            print_event(&ev);
+                            if matches!(&ev, ChannelEvent::Document { kind: k } if *k == kind) {
+                                show(&channel);
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break Ok(()),
+                    },
+                }
+            }
+        }
+        _ => {
+            let (hash, size, dest) = (
+                a.hash.ok_or("missing --hash")?,
+                a.size.ok_or("missing --size")?,
+                a.dest.clone().ok_or("missing --dest")?,
+            );
+            channel
+                .fetch_blob(
+                    hash,
+                    size,
+                    &dest,
+                    |p| println!("progress: {}/{} bytes {} B/s source={:?}", p.downloaded, p.total, p.bytes_per_sec, p.source),
+                    &a.urls,
+                )
+                .await
+                .map(|path| println!("fetched: {}", path.display()))
+                .map_err(|e| e.to_string())
+        }
+    };
+    channel.close().await;
+    result
+}
+
 fn main() -> ExitCode {
+    let mut raw = std::env::args().skip(1).peekable();
+    if let Some(mode) = raw.peek().filter(|m| *m == "doc" || *m == "fetch").cloned() {
+        raw.next();
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("error: tokio runtime: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let out = parse_sub(mode, raw).and_then(|a| rt.block_on(run_sub(a)));
+        return match out {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(ParseOutcome::Help) => {
             println!("{USAGE}");

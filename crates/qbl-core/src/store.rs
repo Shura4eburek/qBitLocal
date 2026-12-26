@@ -27,6 +27,40 @@ const ROOM_PEERS: Table<16> = TableDefinition::new("room_peers");
 const ROOM_EVENTS: Table<EVENT_KEY_LEN> = TableDefinition::new("room_events");
 /// Update channels by channel ID (specs/002-update-channel, data-model ChannelRecord).
 const CHANNELS: Table<16> = TableDefinition::new("channels");
+/// Documents per channel and kind: channel_id ‖ blake3(kind) → [`DocState`]
+/// (specs/003-channel-docs-blobs research R8). New tables only: 002 records stay as they are.
+const CHANNEL_DOCS: Table<48> = TableDefinition::new("channel_docs");
+/// Hash cache of provided files: channel_id ‖ blake3(path) → [`BlobFileRecord`].
+const CHANNEL_BLOBS: Table<48> = TableDefinition::new("channel_blobs");
+/// Publisher: last published seq per channel and kind (channel_id ‖ blake3(kind) → u64).
+const CHANNEL_PUB_DOCS: Table<48> = TableDefinition::new("channel_pub_docs");
+
+/// Document state of one kind in a channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocState {
+    pub kind: String,
+    /// Content downloaded and checked: what `Channel::document` returns.
+    pub current: Option<crate::channel::doc::SignedDoc>,
+    /// Header accepted, content still to fetch.
+    pub pending: Option<crate::channel::doc::SignedDoc>,
+}
+
+/// A hashed file of a provided directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobFileRecord {
+    pub path: String,
+    pub size: u64,
+    /// Modification time, nanoseconds since the Unix epoch.
+    pub mtime: u64,
+    pub hash: [u8; 32],
+}
+
+fn sub_key(channel: &[u8; 16], name: &[u8]) -> [u8; 48] {
+    let mut key = [0; 48];
+    key[..16].copy_from_slice(channel);
+    key[16..].copy_from_slice(blake3::hash(name).as_bytes());
+    key
+}
 
 /// Role of this node in an update channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +226,9 @@ impl Store {
         }
         tx.open_table(ROOM_EVENTS).map_err(db_err)?;
         tx.open_table(CHANNELS).map_err(db_err)?;
+        for table in [CHANNEL_DOCS, CHANNEL_BLOBS, CHANNEL_PUB_DOCS] {
+            tx.open_table(table).map_err(db_err)?;
+        }
         tx.commit().map_err(db_err)?;
         Ok(Self { db })
     }
@@ -308,6 +345,55 @@ impl Store {
         Ok(added)
     }
 
+    /// Removes one event of the log (a superseded channel document header).
+    pub fn delete_room_event(&self, room: &[u8; 16], key: &EventKey) -> Result<bool> {
+        self.delete(ROOM_EVENTS, key.encode(room))
+    }
+
+    pub fn put_doc_state(&self, channel: &[u8; 16], state: &DocState) -> Result<()> {
+        self.put(CHANNEL_DOCS, sub_key(channel, state.kind.as_bytes()), state)
+    }
+
+    pub fn list_doc_states(&self, channel: &[u8; 16]) -> Result<Vec<DocState>> {
+        self.list_prefix(CHANNEL_DOCS, channel)
+    }
+
+    pub fn put_blob_file(&self, channel: &[u8; 16], rec: &BlobFileRecord) -> Result<()> {
+        self.put(CHANNEL_BLOBS, sub_key(channel, rec.path.as_bytes()), rec)
+    }
+
+    pub fn get_blob_file(&self, channel: &[u8; 16], path: &str) -> Result<Option<BlobFileRecord>> {
+        self.get(CHANNEL_BLOBS, sub_key(channel, path.as_bytes()))
+    }
+
+    pub fn delete_blob_file(&self, channel: &[u8; 16], path: &str) -> Result<bool> {
+        self.delete(CHANNEL_BLOBS, sub_key(channel, path.as_bytes()))
+    }
+
+    pub fn put_pub_doc_seq(&self, channel: &[u8; 16], kind: &str, seq: u64) -> Result<()> {
+        self.put(CHANNEL_PUB_DOCS, sub_key(channel, kind.as_bytes()), &seq)
+    }
+
+    pub fn get_pub_doc_seq(&self, channel: &[u8; 16], kind: &str) -> Result<Option<u64>> {
+        self.get(CHANNEL_PUB_DOCS, sub_key(channel, kind.as_bytes()))
+    }
+
+    /// Values whose 48-byte key starts with `channel`.
+    fn list_prefix<V: DeserializeOwned>(&self, def: Table<48>, channel: &[u8; 16]) -> Result<Vec<V>> {
+        let mut lo = [0u8; 48];
+        lo[..16].copy_from_slice(channel);
+        let mut hi = [0xffu8; 48];
+        hi[..16].copy_from_slice(channel);
+        let tx = self.db.begin_read().map_err(db_err)?;
+        let table = tx.open_table(def).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.range(lo..=hi).map_err(db_err)? {
+            let (_, value) = entry.map_err(db_err)?;
+            out.push(decode(value.value())?);
+        }
+        Ok(out)
+    }
+
     /// Up to `limit` events strictly after `after` (from the start if `None`), oldest first.
     pub fn room_events_after<T: DeserializeOwned>(
         &self,
@@ -413,6 +499,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    /// A database written by 002 (no 003 tables) opens and its channel record reads.
+    #[test]
+    fn opens_a_002_database() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = Database::create(dir.path().join(FILE_NAME)).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut t = tx.open_table(CHANNELS).unwrap();
+                let rec = ChannelRecord {
+                    id: [1; 16],
+                    publisher: [2; 32],
+                    role: ChannelRole::Seed,
+                    keep: 3,
+                    highest: Some(("1.0.0".into(), [3; 32])),
+                    last_published: None,
+                    joined_at: 5,
+                };
+                t.insert([1; 16], encode(&rec).unwrap().as_slice()).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.get_channel(&[1; 16]).unwrap().unwrap().keep, 3);
+        assert!(store.list_doc_states(&[1; 16]).unwrap().is_empty());
+        let st = DocState { kind: "catalog".into(), current: None, pending: None };
+        store.put_doc_state(&[1; 16], &st).unwrap();
+        store.put_doc_state(&[2; 16], &DocState { kind: "x".into(), current: None, pending: None }).unwrap();
+        assert_eq!(store.list_doc_states(&[1; 16]).unwrap(), vec![st]);
+        store.put_pub_doc_seq(&[1; 16], "catalog", 4).unwrap();
+        assert_eq!(store.get_pub_doc_seq(&[1; 16], "catalog").unwrap(), Some(4));
     }
 
     fn key(lamport: u64, id: u8) -> EventKey {

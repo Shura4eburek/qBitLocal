@@ -187,6 +187,11 @@ impl PublisherSecret {
     pub fn public(&self) -> PublisherPub {
         PublisherPub(self.0.verifying_key().to_bytes())
     }
+
+    /// Signs `msg` as is (the caller adds the domain tag).
+    pub(crate) fn sign_raw(&self, msg: &[u8]) -> [u8; 64] {
+        self.0.sign(msg).to_bytes()
+    }
 }
 
 /// Shows only the public key.

@@ -25,6 +25,8 @@ use tokio::task::JoinHandle;
 
 use self::event::{Body, DEFAULT_MEMBERS, MAX_MEMBERS, RoomEvent, SignedEvent, Unsigned};
 use self::id::RoomSecret;
+use crate::channel::announce::{AnnounceV1, LocalAnnounce};
+use crate::channel::doc::SignedDoc;
 use crate::channel::manifest::{PublisherPub, SignedManifest};
 #[cfg(test)]
 use crate::channel::manifest::PublisherSecret;
@@ -50,6 +52,17 @@ const CHANNEL_RESOLVE_EVERY: Duration = Duration::from_secs(30);
 enum RoomMsg {
     Event(SignedEvent),
     Presence { endpoint_id: [u8; 32], nickname: String },
+    /// Channel only (specs/003-channel-docs-blobs research R3). Last: a 002 node cannot
+    /// decode it and skips the message; `Presence` stays byte-identical.
+    Announce(AnnounceV1),
+}
+
+/// What a channel room hands to `channel::Channel`.
+#[derive(Debug, Clone)]
+pub(crate) enum ChannelIn {
+    Release(SignedManifest),
+    /// An accepted document header; `from` relayed it (a source of the content).
+    Doc { doc: SignedDoc, from: EndpointId },
 }
 
 /// ((root hash, file), author nickname).
@@ -86,14 +99,41 @@ struct Live {
 /// Channel part of a [`Live`] (specs/002-update-channel, research R1).
 struct ChannelLive {
     publisher: PublisherPub,
-    /// New manifests, in arrival order (consumer: `channel::Channel`).
-    releases: mpsc::UnboundedSender<SignedManifest>,
+    /// New manifests and document headers, in arrival order (consumer: `channel::Channel`).
+    releases: mpsc::UnboundedSender<ChannelIn>,
     last_resolve: Option<Instant>,
     /// Last successful pull of the log from a member.
     last_answer: Option<Instant>,
     /// Manifest ids already in the log: a relayed copy under a new Lamport time is a
     /// new event, but must not grow the log (each pull sends the whole log).
     seen: HashSet<[u8; 32]>,
+    /// Document header ids already in the log (relays are duplicates).
+    seen_docs: HashSet<[u8; 32]>,
+    /// Best header per kind: rank `(seq, body)` and its log key.
+    doc_best: HashMap<String, ((u64, [u8; 32]), EventKey)>,
+    /// Our part of `Announce`, set by the channel.
+    local: LocalAnnounce,
+    /// Announcements of the others, expire with `PRESENCE_TTL`.
+    announces: HashMap<EndpointId, (AnnounceV1, Instant)>,
+    /// Test hook: no `Announce` is sent (a 002-like member).
+    muted: bool,
+}
+
+impl ChannelLive {
+    fn new(publisher: PublisherPub, releases: mpsc::UnboundedSender<ChannelIn>) -> Self {
+        Self {
+            publisher,
+            releases,
+            last_resolve: None,
+            last_answer: None,
+            seen: HashSet::new(),
+            seen_docs: HashSet::new(),
+            doc_best: HashMap::new(),
+            local: LocalAnnounce::default(),
+            announces: HashMap::new(),
+            muted: false,
+        }
+    }
 }
 
 impl Live {
@@ -153,11 +193,27 @@ impl Live {
                         false
                     }
                 },
+                Body::Document { kind, doc } => match doc.verify(&self.topic, &ch.publisher, kind) {
+                    Ok(d) => {
+                        // Only a header better than the best one of its kind (spec FR-004).
+                        let rank = (d.seq, doc.body());
+                        !ch.seen_docs.contains(&doc.id())
+                            && ch
+                                .doc_best
+                                .get(kind)
+                                .is_none_or(|(best, _)| crate::channel::doc::better(rank, *best))
+                    }
+                    Err(reason) => {
+                        tracing::warn!(reason = reason.as_str(), "doc.rejected");
+                        false
+                    }
+                },
                 _ => false,
             };
         }
         match &ev.ev.body {
-            Body::Release { .. } => false,
+            // Channel bodies are never part of a room.
+            Body::Release { .. } | Body::Document { .. } => false,
             Body::Meta { .. } => self.created_by.is_none_or(|c| c == author),
             Body::FileRemoved { root_hash } => {
                 self.files.get(root_hash).is_none_or(|f| f.author == author)
@@ -172,8 +228,18 @@ impl Live {
             return;
         };
         self.lamport = self.lamport.max(ev.ev.lamport);
-        if let (Some(ch), Body::Release { manifest }) = (self.channel.as_mut(), &ev.ev.body) {
-            ch.seen.insert(manifest.id());
+        match (self.channel.as_mut(), &ev.ev.body) {
+            (Some(ch), Body::Release { manifest }) => {
+                ch.seen.insert(manifest.id());
+            }
+            (Some(ch), Body::Document { kind, doc }) => {
+                ch.seen_docs.insert(doc.id());
+                if let Some(rank) = doc.rank() {
+                    let key = EventKey { lamport: ev.ev.lamport, id: ev.id };
+                    ch.doc_best.insert(kind.clone(), (rank, key));
+                }
+            }
+            _ => {}
         }
         match &ev.ev.body {
             Body::Meta { name, member_limit } => {
@@ -206,7 +272,7 @@ impl Live {
             Body::FileRemoved { root_hash } => {
                 self.files.remove(root_hash);
             }
-            Body::Chat { .. } | Body::Leave | Body::Release { .. } => {}
+            Body::Chat { .. } | Body::Leave | Body::Release { .. } | Body::Document { .. } => {}
         }
     }
 }
@@ -361,6 +427,7 @@ fn body_json(body: &Body) -> Value {
         Body::Join { nickname } => json!({ "type": "Join", "nickname": nickname }),
         Body::Leave => json!({ "type": "Leave" }),
         Body::Release { .. } => json!({ "type": "Release" }),
+        Body::Document { kind, .. } => json!({ "type": "Document", "kind": kind }),
     }
 }
 
@@ -440,18 +507,34 @@ impl Rooms {
         let added = self.shared.db.append_room_event(&secret.0, key, signed).ok()?;
         if added {
             let meta_changed;
+            let replaced;
             {
                 let mut rooms = self.shared.lock();
                 let live = rooms.get_mut(&secret.0)?;
+                replaced = match (&live.channel, &ev.ev.body) {
+                    (Some(ch), Body::Document { kind, .. }) => ch.doc_best.get(kind).map(|(_, k)| *k),
+                    _ => None,
+                };
                 live.apply(&ev);
                 meta_changed = matches!(ev.ev.body, Body::Meta { .. });
+            }
+            // One header per kind in the log: the log stays small for 002 pulls (R2).
+            if let Some(old) = replaced {
+                let _ = self.shared.db.delete_room_event(&secret.0, &old);
+            }
+            if let Body::Document { doc, .. } = &ev.ev.body {
+                if let Some(ch) = self.shared.lock().get(&secret.0).and_then(|l| l.channel.as_ref()) {
+                    let from = EndpointId::from_bytes(&ev.ev.author).unwrap_or(self.shared.me);
+                    let _ = ch.releases.send(ChannelIn::Doc { doc: doc.clone(), from });
+                }
+                return Some(key);
             }
             if meta_changed {
                 self.save_record(secret);
             }
             if let Body::Release { manifest } = &ev.ev.body {
                 if let Some(ch) = self.shared.lock().get(&secret.0).and_then(|l| l.channel.as_ref()) {
-                    let _ = ch.releases.send(manifest.clone());
+                    let _ = ch.releases.send(ChannelIn::Release(manifest.clone()));
                 }
                 return Some(key);
             }
@@ -555,6 +638,7 @@ impl Rooms {
                                 self.on_presence(&secret, id, nickname);
                             }
                         }
+                        RoomMsg::Announce(a) => self.on_announce(&secret, a),
                     }
                 }
                 Event::NeighborUp(peer) => {
@@ -625,6 +709,35 @@ impl Rooms {
                 nickname: self.shared.nickname(),
             };
             let _ = sender.broadcast(seal_msg(secret, &msg)).await;
+            self.send_announce(secret, &sender).await;
+        }
+    }
+
+    /// `Announce` of a channel, right after `Presence`, fitted to one gossip message.
+    async fn send_announce(&self, secret: &RoomSecret, sender: &GossipSender) {
+        let local = match self.shared.lock().get(&secret.0).and_then(|l| l.channel.as_ref()) {
+            Some(ch) if !ch.muted => ch.local.clone(),
+            _ => return,
+        };
+        let max = sender.max_content_size();
+        let a = local.build(*self.shared.me.as_bytes(), max, |a| {
+            seal_msg(secret, &RoomMsg::Announce(a.clone())).len()
+        });
+        let msg = seal_msg(secret, &RoomMsg::Announce(a));
+        if msg.len() <= max {
+            let _ = sender.broadcast(msg).await;
+        } else {
+            tracing::warn!(bytes = msg.len(), "announce does not fit a gossip message");
+        }
+    }
+
+    fn on_announce(&self, secret: &RoomSecret, a: AnnounceV1) {
+        let Ok(id) = EndpointId::from_bytes(&a.endpoint_id) else { return };
+        if id == self.shared.me {
+            return;
+        }
+        if let Some(ch) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.channel.as_mut()) {
+            ch.announces.insert(id, (a, Instant::now()));
         }
     }
 
@@ -1056,6 +1169,9 @@ impl Rooms {
                 let before = live.presence.len();
                 live.presence
                     .retain(|_, (_, seen)| seen.elapsed() < PRESENCE_TTL);
+                if let Some(ch) = live.channel.as_mut() {
+                    ch.announces.retain(|_, (_, seen)| seen.elapsed() < PRESENCE_TTL);
+                }
                 let publish = live.last_publish.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY);
                 (live.presence.len() != before, publish)
             };
@@ -1083,7 +1199,7 @@ impl Rooms {
         secret: RoomSecret,
         publisher: PublisherPub,
         extra: Vec<EndpointId>,
-    ) -> Result<mpsc::UnboundedReceiver<SignedManifest>> {
+    ) -> Result<mpsc::UnboundedReceiver<ChannelIn>> {
         let (tx, rx) = mpsc::unbounded_channel();
         let rec = RoomRecord {
             id: secret.0,
@@ -1101,17 +1217,18 @@ impl Rooms {
             }
         }
         let mut live = Live::new(secret, &rec);
-        live.channel = Some(ChannelLive {
-            publisher,
-            releases: tx,
-            last_resolve: None,
-            last_answer: None,
-            seen: HashSet::new(),
-        });
+        live.channel = Some(ChannelLive::new(publisher, tx));
         self.shared.lock().insert(secret.0, live);
         let seen: HashSet<[u8; 32]> = self.channel_manifests(&secret).iter().map(SignedManifest::id).collect();
+        let docs = self.channel_doc_log(&secret);
         if let Some(ch) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.channel.as_mut()) {
             ch.seen = seen;
+            for (key, kind, doc) in docs {
+                ch.seen_docs.insert(doc.id());
+                if let Some(rank) = doc.rank() {
+                    ch.doc_best.insert(kind, (rank, key));
+                }
+            }
         }
         self.subscribe(secret, Vec::new()).await?;
         let this = self.clone_handle();
@@ -1202,6 +1319,106 @@ impl Rooms {
         out
     }
 
+    /// Best document header per kind from the log; worse ones are deleted (one header per
+    /// kind, research R2), so this also repairs a log left by a crash between the two.
+    fn channel_doc_log(&self, secret: &RoomSecret) -> Vec<(EventKey, String, SignedDoc)> {
+        let (topic, publisher) = {
+            let rooms = self.shared.lock();
+            let Some(live) = rooms.get(&secret.0) else { return Vec::new() };
+            let Some(ch) = &live.channel else { return Vec::new() };
+            (live.topic, ch.publisher)
+        };
+        let mut best: HashMap<String, (EventKey, SignedDoc, (u64, [u8; 32]))> = HashMap::new();
+        let mut worse = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .shared
+                .db
+                .room_events_after::<SignedEvent>(&secret.0, after, 1000)
+                .unwrap_or_default();
+            if page.is_empty() {
+                break;
+            }
+            for (key, signed) in &page {
+                after = Some(*key);
+                let Some(ev) = signed.verify(&topic) else { continue };
+                let Body::Document { kind, doc } = ev.ev.body else { continue };
+                let Ok(d) = doc.verify(&topic, &publisher, &kind) else {
+                    worse.push(*key);
+                    continue;
+                };
+                let rank = (d.seq, doc.body());
+                match best.get(&kind) {
+                    Some((old, _, r)) if !crate::channel::doc::better(rank, *r) => {
+                        if old != key {
+                            worse.push(*key);
+                        }
+                    }
+                    prev => {
+                        if let Some((old, _, _)) = prev {
+                            worse.push(*old);
+                        }
+                        best.insert(kind, (*key, doc, rank));
+                    }
+                }
+            }
+        }
+        for key in worse {
+            let _ = self.shared.db.delete_room_event(&secret.0, &key);
+        }
+        best.into_iter().map(|(kind, (key, doc, _))| (key, kind, doc)).collect()
+    }
+
+    /// Current best document headers of the channel log.
+    pub(crate) fn channel_docs(&self, secret: &RoomSecret) -> Vec<SignedDoc> {
+        self.channel_doc_log(secret).into_iter().map(|(_, _, d)| d).collect()
+    }
+
+    /// Publishes a document header (signed by the publisher key).
+    pub(crate) async fn publish_doc(&self, secret: &RoomSecret, kind: String, doc: SignedDoc) -> Result<()> {
+        self.publish_event(secret, Body::Document { kind, doc }).await.map(|_| ())
+    }
+
+    /// Sets our part of the channel `Announce`; `now` = send it right away.
+    pub(crate) async fn set_channel_announce(&self, secret: &RoomSecret, local: LocalAnnounce, now: bool) {
+        if let Some(ch) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.channel.as_mut()) {
+            ch.local = local;
+        } else {
+            return;
+        }
+        if now {
+            let sender = self.shared.lock().get(&secret.0).and_then(|l| l.sender.clone());
+            if let Some(sender) = sender {
+                self.send_announce(secret, &sender).await;
+            }
+        }
+    }
+
+    /// Sends `Presence` and `Announce` now (e.g. after a `Permission` answer).
+    pub(crate) async fn announce_now(&self, secret: &RoomSecret) {
+        self.send_presence(secret).await;
+    }
+
+    /// Unexpired announcements of the online members.
+    pub(crate) fn channel_announces(&self, secret: &RoomSecret) -> Vec<(EndpointId, AnnounceV1, Instant)> {
+        let rooms = self.shared.lock();
+        let Some(live) = rooms.get(&secret.0) else { return Vec::new() };
+        let Some(ch) = &live.channel else { return Vec::new() };
+        ch.announces
+            .iter()
+            .filter(|(_, (_, seen))| seen.elapsed() < PRESENCE_TTL)
+            .map(|(id, (a, seen))| (*id, a.clone(), *seen))
+            .collect()
+    }
+
+    /// The check of the blob gate: `peer` online in the channel room (research R4).
+    pub(crate) fn online_check(&self) -> crate::share::OnlineCheck {
+        let shared = self.shared.clone();
+        Box::new(move |room, peer| shared.lock().get(room).is_some_and(|l| l.online().contains(peer)))
+    }
+
+
     /// Publishes a manifest (the caller signed it with the publisher key).
     pub(crate) async fn publish_release(&self, secret: &RoomSecret, manifest: SignedManifest) -> Result<()> {
         self.publish_event(secret, Body::Release { manifest }).await.map(|_| ())
@@ -1221,6 +1438,54 @@ impl Rooms {
         let sender = self.shared.lock().get(&secret.0).and_then(|l| l.sender.clone());
         if let Some(sender) = sender {
             let _ = sender.broadcast(seal_msg(secret, &RoomMsg::Event(signed))).await;
+        }
+    }
+
+    /// Test hook: broadcasts a `Document` event with any header, unchecked locally.
+    pub(crate) async fn debug_broadcast_doc(&self, secret: &RoomSecret, kind: String, doc: SignedDoc, lamport: u64) {
+        let ev = Unsigned {
+            room: *secret.topic_id().as_bytes(),
+            author: *self.shared.me.as_bytes(),
+            lamport,
+            wall_time: now_secs(),
+            body: Body::Document { kind, doc },
+        };
+        let signed = SignedEvent::create(&self.shared.key, &ev);
+        let sender = self.shared.lock().get(&secret.0).and_then(|l| l.sender.clone());
+        if let Some(sender) = sender {
+            let _ = sender.broadcast(seal_msg(secret, &RoomMsg::Event(signed))).await;
+        }
+    }
+
+    /// Number of `Document` events in the channel log (tests: one per kind).
+    pub(crate) fn debug_doc_events(&self, secret: &RoomSecret) -> usize {
+        let mut n = 0;
+        let mut after = None;
+        loop {
+            let page = self
+                .shared
+                .db
+                .room_events_after::<SignedEvent>(&secret.0, after, 1000)
+                .unwrap_or_default();
+            if page.is_empty() {
+                break;
+            }
+            for (key, signed) in &page {
+                after = Some(*key);
+                if let Ok(ev) = postcard::from_bytes::<Unsigned>(&signed.payload)
+                    && matches!(ev.body, Body::Document { .. })
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Test hook: stops sending `Announce` (a member that behaves like a 002 node).
+    pub(crate) fn debug_mute_announce(&self, secret: &RoomSecret) {
+        if let Some(ch) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.channel.as_mut()) {
+            ch.muted = true;
         }
     }
 
@@ -1447,7 +1712,7 @@ mod tests {
         assert_eq!(live.lamport, 5);
     }
 
-    fn channel_live(publisher: PublisherPub) -> (Live, mpsc::UnboundedReceiver<SignedManifest>) {
+    fn channel_live(publisher: PublisherPub) -> (Live, mpsc::UnboundedReceiver<ChannelIn>) {
         let secret = RoomSecret([4; 16]).channel_room();
         let rec = RoomRecord {
             id: secret.0,
@@ -1459,13 +1724,7 @@ mod tests {
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let mut live = Live::new(secret, &rec);
-        live.channel = Some(ChannelLive {
-            publisher,
-            releases: tx,
-            last_resolve: None,
-            last_answer: None,
-            seen: HashSet::new(),
-        });
+        live.channel = Some(ChannelLive::new(publisher, tx));
         (live, rx)
     }
 
@@ -1541,6 +1800,106 @@ mod tests {
         }
     }
 
+    /// The enums of a 002 node (38fda90), to check what it makes of 003 messages.
+    mod v002 {
+        use serde::{Deserialize, Serialize};
+        #[derive(Debug, Serialize, Deserialize)]
+        pub enum RoomMsg {
+            Event(crate::room::event::SignedEvent),
+            Presence { endpoint_id: [u8; 32], nickname: String },
+        }
+        #[derive(Debug, Serialize, Deserialize)]
+        pub enum Body {
+            Chat { text: String },
+            FileShared { root_hash: [u8; 32], name: String, size: u64, file_count: u32, invite: String },
+            FileRemoved { root_hash: [u8; 32] },
+            Meta { name: String, member_limit: u8 },
+            Join { nickname: String },
+            Leave,
+            Release { manifest: crate::channel::manifest::SignedManifest },
+        }
+        #[derive(Debug, Serialize, Deserialize)]
+        pub struct Unsigned {
+            pub room: [u8; 32],
+            pub author: [u8; 32],
+            pub lamport: u64,
+            pub wall_time: u64,
+            pub body: Body,
+        }
+    }
+
+    /// A 002 node skips `Announce` and cannot read the body of a `Document` event (so it
+    /// drops it), while it still reads `Presence` and `Release` of a 003 node.
+    #[test]
+    fn v002_decoder_skips_003_messages() {
+        use crate::channel::announce::{AnnounceV1, DocRef, HaveSet};
+        let announce = RoomMsg::Announce(AnnounceV1 {
+            endpoint_id: [1; 32],
+            mirror: true,
+            docs: vec![DocRef { kind: "catalog".into(), seq: 1, body: [2; 32], content: [3; 32] }],
+            have: HaveSet::Prefixes(vec![[4; 8]]),
+        });
+        let bytes = postcard::to_stdvec(&announce).unwrap();
+        assert!(postcard::from_bytes::<v002::RoomMsg>(&bytes).is_err());
+
+        let author = SecretKey::from_bytes(&[1; 32]);
+        let key = PublisherSecret::generate();
+        let topic = [3; 32];
+        let doc = crate::channel::doc::SignedDoc::sign(
+            &key,
+            &crate::channel::doc::DocV1 { channel: topic, kind: "catalog".into(), seq: 1, size: 2, blake3: [0; 32] },
+        );
+        let ev = Unsigned {
+            room: topic,
+            author: *author.public().as_bytes(),
+            lamport: 9,
+            wall_time: 1,
+            body: Body::Document { kind: "catalog".into(), doc },
+        };
+        let msg = RoomMsg::Event(SignedEvent::create(&author, &ev));
+        let bytes = postcard::to_stdvec(&msg).unwrap();
+        let Ok(v002::RoomMsg::Event(signed)) = postcard::from_bytes::<v002::RoomMsg>(&bytes) else {
+            panic!("the event envelope is the same");
+        };
+        assert!(postcard::from_bytes::<v002::Unsigned>(&signed.payload).is_err(), "002 drops the body");
+
+        let (presence, release) = v002_messages();
+        for m in [presence, release] {
+            let bytes = postcard::to_stdvec(&m).unwrap();
+            assert!(postcard::from_bytes::<v002::RoomMsg>(&bytes).is_ok());
+        }
+    }
+
+    /// Equal seq: the same header wins whatever the order of arrival (spec FR-004).
+    #[test]
+    fn channel_doc_tie_break_is_order_independent() {
+        use crate::channel::doc::{DocV1, SignedDoc};
+        let publisher = PublisherSecret::generate();
+        let relay = SecretKey::from_bytes(&[5; 32]);
+        let mk = |topic: [u8; 32], content: &[u8], lamport: u64| {
+            let d = DocV1 { channel: topic, kind: "marks".into(), seq: 3, size: content.len() as u64, blake3: *blake3::hash(content).as_bytes() };
+            let doc = SignedDoc::sign(&publisher, &d);
+            (doc.clone(), event(topic, &relay, lamport, Body::Document { kind: "marks".into(), doc }))
+        };
+        let mut winners = Vec::new();
+        for order in [[b"aa".as_slice(), b"bb".as_slice()], [b"bb".as_slice(), b"aa".as_slice()]] {
+            let (mut live, _rx) = channel_live(publisher.public());
+            let topic = live.topic;
+            for (i, content) in order.iter().enumerate() {
+                let (_, ev) = mk(topic, content, i as u64 + 1);
+                if live.admits(&ev) {
+                    live.apply(&ev);
+                }
+            }
+            let (_, dup) = mk(topic, order[0], 9);
+            let best = live.channel.as_ref().unwrap().doc_best.get("marks").unwrap().0;
+            winners.push(best);
+            // A relay of either one again is not admitted.
+            assert!(!live.admits(&dup) || best.1 != mk(topic, order[0], 9).0.body());
+        }
+        assert_eq!(winners[0], winners[1]);
+    }
+
     #[test]
     fn channel_accepts_only_releases_of_the_publisher() {
         use crate::channel::manifest::PublisherSecret;
@@ -1593,6 +1952,13 @@ mod tests {
         let k = SecretKey::from_bytes(&[1; 32]);
         let ev = event(topic, &k, 1, Body::Release { manifest: manifest(topic, &PublisherSecret::generate()) });
         assert!(!live.admits(&ev));
+        let key = PublisherSecret::generate();
+        let doc = crate::channel::doc::SignedDoc::sign(
+            &key,
+            &crate::channel::doc::DocV1 { channel: topic, kind: "catalog".into(), seq: 1, size: 0, blake3: [0; 32] },
+        );
+        let ev = event(topic, &k, 2, Body::Document { kind: "catalog".into(), doc });
+        assert!(!live.admits(&ev), "a room never accepts channel documents");
     }
 
     #[test]

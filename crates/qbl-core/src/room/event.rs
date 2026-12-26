@@ -45,6 +45,13 @@ pub enum Body {
     Release {
         manifest: crate::channel::manifest::SignedManifest,
     },
+    /// Update channel only: a document header signed by the publisher
+    /// (specs/003-channel-docs-blobs). Last, so that the indices above do not change; a
+    /// 002 node cannot decode it and drops the event.
+    Document {
+        kind: String,
+        doc: crate::channel::doc::SignedDoc,
+    },
 }
 
 impl Body {
@@ -66,6 +73,11 @@ impl Body {
             Body::FileRemoved { .. } | Body::Leave => true,
             Body::Release { manifest } => {
                 manifest.payload.len() <= MAX_MANIFEST_BYTES && manifest.signature.len() == 64
+            }
+            Body::Document { kind, doc } => {
+                kind.chars().count() <= crate::channel::doc::MAX_KIND_CHARS
+                    && doc.payload.len() <= crate::channel::doc::MAX_DOC_PAYLOAD
+                    && doc.signature.len() == 64
             }
         }
     }

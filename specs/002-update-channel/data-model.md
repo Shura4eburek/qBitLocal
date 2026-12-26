@@ -3,10 +3,8 @@
 ## ChannelId
 
 - 16-байтный секрет (тип `RoomSecret` из 001), текстовая форма как у ID комнаты.
-- Производные значения (`blake3::derive_key`, свой контекст):
-  - `channel_topic` = `derive_key("qbl channel v1 topic", secret)` — gossip-топик и поле `channel` манифеста;
-  - `channel_key` = `derive_key("qbl channel v1 key", secret)` — шифрование сообщений топика и challenge room-sync;
-  - `rendezvous_seed` = `derive_key("qbl channel v1 rendezvous", secret)`.
+- Канал — это комната 001 со своим внутренним секретом: `room = derive_key("qbl channel v1 secret", secret)[..16]` (`RoomSecret::channel_room()`). От `room` обычными правилами 001 выводятся gossip-топик, ключ шифрования сообщений и challenge room-sync, сид rendezvous. Поэтому топик и rendezvous канала не совпадают с комнатой, открытой по тому же ID.
+- `channel_topic` (поле `channel` манифеста) — gossip-топик внутренней комнаты (`Channel::topic()`).
 
 ## PublisherKey
 

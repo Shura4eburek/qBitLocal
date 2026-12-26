@@ -122,3 +122,21 @@
 ## R12. Лицензия
 
 **Решение**: в корне `Cargo.toml` объявлен `license = "MIT"`, но `crates/qbl-core/Cargo.toml` не наследует `license.workspace`, а файла `LICENSE` нет. В рамках фичи нужно добавить `LICENSE` (MIT) и `license.workspace = true` в `qbl-core` и в новый крейт. MIT совместим с GPL-3.0 потребителя.
+
+## S1: результаты (2026-12-26)
+
+Проверялось на телефоне (Android 14, arm64-v8a, 2,8 ГБ ОЗУ) через `adb shell` из `/data/local/tmp`. Шаги в самом Termux перенесены в T041.
+
+| Проверка | Итог |
+|---|---|
+| Сборка `aws-lc-sys` в Docker (NDK r27c, cmake + ninja) | ✅ без доработок |
+| Линковка | ❌ при `--platform 24`: в bionic до API 28 нет `syncfs` (его вызывает `iroh-blobs`). ✅ с `--platform 28`: минимальная версия Android 9, у телефона API 34 |
+| (а) n0 relay | ✅ `home_relay = use1-1.relay.n0.iroh.link`. TLS iroh на webpki-roots работает |
+| (б) 60 МБ с ПК на телефон по invite | ✅ md5 совпал |
+| (в) прямое соединение в LAN | ✅ 60 МБ за несколько секунд, через relay так быстро не бывает |
+| (г) DNS / JNI | ⚠️ `netdev` и `n0-dns-resolver` проверяют контекст JVM внутри `catch_unwind` и падают на fallback: DNS — на встроенные nameserver'ы, интерфейсы — без JNI-дополнений. Это безвредно, но стандартный panic hook печатал сообщение. В `qbl-tools` стоит свой hook (`common::quiet_android_probes`), который это сообщение глушит |
+| (г) pkarr через свой reqwest-клиент на webpki-roots (`rendezvous.rs`, `cfg(android)`) | ✅ собирается. Работа rendezvous проверяется в T041 (канал на телефоне) |
+| (д) RSS | ✅ ~19 МБ (VmHWM 19,8 МБ) при раздаче 60 МБ |
+| (е) 30 мин с выключенным экраном | ⏭ перенесено в T041/T049: в `adb shell` Doze на процесс не действует, проверка имеет смысл только в Termux с `termux-wake-lock` |
+
+Скрипт `scripts/build-android-seed.sh`: `--platform 28`. `adb push` вызывается с `MSYS_NO_PATHCONV=1` и путём через `cygpath -w` (Git Bash). Повторная сборка с прогретым кэшем занимает ~2,5 мин.

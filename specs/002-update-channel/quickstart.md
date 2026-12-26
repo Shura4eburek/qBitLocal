@@ -30,7 +30,7 @@ qbl-publish channel new --key publisher.key   # печатает channel/publish
 
 ## 3. Сид (Тел) — по docs/seed-termux.md
 
-`seed.toml` с channel/publisher, boot-скрипт, `termux-wake-lock`. Затем перезагрузить телефон и через 2 минуты выполнить `qbl-seed status` → `running`, `versions: []`.
+`seed.toml` с channel/publisher, boot-скрипт, `termux-wake-lock` — быстрее всего одной командой `scripts/termux/install.sh` (раздел «Быстрая установка» в docs/seed-termux.md). Затем перезагрузить телефон и через 2 минуты выполнить `qbl-seed status` → `running`, `versions: []`.
 
 ## 4. Публикация → сид → клиент (SC-001, SC-002)
 

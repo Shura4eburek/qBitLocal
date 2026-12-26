@@ -35,6 +35,27 @@
 
 Опция «Mainline DHT» (выключена по умолчанию) дополнительно публикует записи комнат в публичной DHT BitTorrent. Это помогает находить участников комнаты без DNS-сервера n0, но ваш адрес узла становится виден в публичной сети. Содержимое комнат при этом остаётся зашифрованным.
 
+## Канал обновлений
+
+Подписанный канал раздачи новых версий одного архива внешнему приложению по p2p (iroh), без своего сервера. Издатель публикует версию, сиды (постоянные узлы) хранят и раздают последние версии, клиенты скачивают их у издателя или у сидов. Если издатель офлайн, обновление приходит с сида.
+
+Роли:
+- **Издатель** — `qbl-publish`: `keygen` (ключ издателя), `channel new` (ID канала и публичный ключ), `publish <архив> --channel ID --version X`.
+- **Сид** — `qbl-seed run` / `status` на Android (Termux) или Windows. Держит 3 последние версии (`keep = 3`).
+- **Клиент** — встраивается через `qbl_core::channel::Channel` (`open`, `refresh`, `subscribe`, `download`). Пример: `crates/qbl-core/examples/channel_client.rs`.
+
+Безопасность:
+- Манифест версии подписан ключом издателя (ed25519) и привязан к ID канала. Подделки и неподписанные манифесты отвергаются.
+- Издатель не публикует версию не выше последней; клиент принимает только версии выше уже известной. Откат версии отвергается.
+- Скачанный файл сверяется по BLAKE3 с манифестом; при несовпадении `dest` не меняется.
+
+Инструкции:
+- Сид на Android: [docs/seed-termux.md](docs/seed-termux.md)
+- Сид на Windows: [docs/seed-windows.md](docs/seed-windows.md)
+- CLI: [specs/002-update-channel/contracts/cli.md](specs/002-update-channel/contracts/cli.md)
+- Встраивание: [specs/002-update-channel/contracts/embed-api.md](specs/002-update-channel/contracts/embed-api.md)
+- Быстрая проверка: [specs/002-update-channel/quickstart.md](specs/002-update-channel/quickstart.md)
+
 ## Сборка из исходников
 
 Нужны Rust ≥ 1.80, Node 22.

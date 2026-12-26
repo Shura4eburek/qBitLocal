@@ -4,3 +4,7 @@ node_modules/
 /src-tauri/gen
 *.log
 /.claude/worktrees/
+
+# Publisher keys of update channels
+publisher.key
+publisher.key.bak-*

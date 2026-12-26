@@ -6,13 +6,18 @@
 pub struct ChannelOptions {
     pub data_dir: PathBuf,          // кэш, state.redb, identity узла
     pub relay: RelayChoice,         // Default | Custom(url)
-    pub keep: u8,                   // версий в кэше, по умолчанию 1
+    pub keep: u8,                   // версий в кэше, по умолчанию 1 (сид — 3)
     pub seed: bool,                 // раздавать скачанное, по умолчанию true (FR-020)
+    pub auto_download: bool,        // сразу качать каждую новую версию в кэш (сид)
+    pub source_timeout: Duration,   // ожидание источника в download(), по умолчанию 120 с
+    pub role: ChannelRole,          // Client | Seed | Publisher (хранится в состоянии канала)
+    pub bootstrap: Vec<EndpointId>, // известные участники помимо rendezvous (R10)
 }
+// ChannelOptions::new(data_dir) — клиент; ChannelOptions::seed(data_dir) — keep 3, auto_download.
 
 impl Channel {
     pub async fn open(id: &str, publisher_pubkey: &str, opts: ChannelOptions) -> Result<Channel, ChannelError>;
-    pub async fn open_on(node: &Node, id: &str, publisher_pubkey: &str, keep: u8) -> Result<Channel, ChannelError>;
+    pub async fn open_on(node: &Node, id: &str, publisher_pubkey: &str, opts: ChannelOptions) -> Result<Channel, ChannelError>; // data_dir/relay игнорируются
 
     /// Последняя валидная версия из локального состояния; не блокирует.
     pub fn latest(&self) -> Option<Manifest>;
@@ -23,6 +28,8 @@ impl Channel {
 
     pub fn subscribe(&self) -> broadcast::Receiver<ChannelEvent>;
     pub fn sources(&self) -> u32;
+    pub fn online(&self) -> Vec<EndpointId>;
+    pub fn versions(&self) -> Vec<Manifest>;      // известные версии, новые первыми
 
     /// Скачивает в кэш, затем атомарно кладёт копию в `dest` (файл).
     /// Возвращает `dest` после сверки BLAKE3. Повторный вызов докачивает.
@@ -38,7 +45,7 @@ impl Channel {
     pub async fn close(self);   // Gone в рой, остановка своего Node (если open)
 }
 
-pub struct Manifest { pub version: semver::Version, pub build_id: String, pub file_name: String,
+pub struct Manifest { pub id: [u8; 32], pub collection_root: [u8; 32], pub version: semver::Version, pub build_id: String, pub file_name: String,
                       pub size: u64, pub blake3: [u8; 32], pub notes: String, pub published_at: u64 }
 
 pub enum ChannelEvent { NewVersion(Manifest), Sources { count: u32 }, ReleaseState { version: semver::Version, state: ReleaseState } }
@@ -46,10 +53,13 @@ pub enum ChannelEvent { NewVersion(Manifest), Sources { count: u32 }, ReleaseSta
 pub enum ChannelError {
     InvalidChannelId, InvalidPublisherKey,
     NoSources,                       // никого онлайн за отведённое время
-    BadSignature,                    // только из verify_manifest(); download() принимает лишь валидные
+    BadSignature(&'static str),      // причина decode|format|signature|channel|limits; только из verify_manifest()
     HashMismatch,                    // файл в кэше/dest не совпал с manifest.blake3 (dest не тронут)
     DiskFull { needed: u64, available: u64 },
     Cancelled,
+    VersionNotGreater { version: String, latest: String }, // publish(): версия не выше latest/last_published
+    VersionConflict(String),         // publish(): та же версия с другим архивом
+    InvalidManifest(String),         // publish(): версия не semver, поля вне пределов
     Io(std::io::Error),
     Network(String),
 }

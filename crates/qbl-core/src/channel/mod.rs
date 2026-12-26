@@ -141,7 +141,7 @@ pub enum ChannelError {
     NoSources,
     #[error("bad manifest: {0}")]
     BadSignature(&'static str),
-    #[error("the archive does not match the manifest")]
+    #[error("the data does not match its blake3 hash")]
     HashMismatch,
     #[error("not enough disk space: need {needed} bytes, available {available}")]
     DiskFull { needed: u64, available: u64 },

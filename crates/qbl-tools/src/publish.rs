@@ -347,7 +347,7 @@ async fn doc(
         return Err(Failure {
             code: qbl_tools::common::Exit::Check,
             message: format!(
-                "{} is {size} bytes, a document is at most {MAX}: put the file in `qbl-seed --blobs <dir>`                  and refer to its hash (qbl-publish hash) from the document",
+                "{} is {size} bytes, a document is at most {MAX}: put the file in `qbl-seed --blobs <dir>` and refer to its hash (qbl-publish hash) from the document",
                 file.display()
             ),
         });

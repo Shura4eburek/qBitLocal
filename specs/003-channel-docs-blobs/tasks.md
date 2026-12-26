@@ -111,7 +111,7 @@ description: "Task list for 003-channel-docs-blobs"
 
 - [X] T033 [P] `docs/seed-windows.md` и `docs/seed-termux.md`: раздел «Зеркало файлов» (`--blobs`, `seed.toml blobs`, переобход 60 с), и что сиды 002 нужно обновить до 003 ради документов
 - [X] T034 [P] `README.md`: в разделе «Канал обновлений» — документы и файлы по хешу, ссылка на `specs/003-channel-docs-blobs/contracts/embed-api.md` (без названий внешних приложений)
-- [ ] T035 Ручной прогон `specs/003-channel-docs-blobs/quickstart.md` §1–§4 на ПК (+ телефон по возможности), включая §3 с бинарями из `git worktree` на `38fda90` (SC-005); результаты в раздел «Прогоны» `quickstart.md`
+- [X] T035 Ручной прогон `specs/003-channel-docs-blobs/quickstart.md` §1–§4 на ПК (+ телефон по возможности), включая §3 с бинарями из `git worktree` на `38fda90` (SC-005); результаты в раздел «Прогоны» `quickstart.md`
 - [ ] T036 `cargo clippy --workspace --all-targets` и `cargo test --workspace` зелёные; `grep -rniE` по репозиторию на название внешнего приложения — пусто
 
 ---

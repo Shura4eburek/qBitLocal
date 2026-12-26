@@ -563,6 +563,29 @@ bootstrap = []
     }
 
     #[test]
+    fn blobs_from_config_flag_override_and_missing_dir() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let toml = format!(
+            "channel = \"c\"\npublisher = \"pk\"\nblobs = ['{}']\n",
+            dir1.path().display()
+        );
+        let file: SeedFile = toml::from_str(&toml).unwrap();
+        let s = settings(&common(), file, None, None, None, None, vec![]).unwrap();
+        assert_eq!(s.blobs, vec![dir1.path().to_path_buf()]);
+
+        let file: SeedFile = toml::from_str(&toml).unwrap();
+        let s = settings(&common(), file, None, None, None, None, vec![dir2.path().to_path_buf()]).unwrap();
+        assert_eq!(s.blobs, vec![dir2.path().to_path_buf()]);
+
+        let missing = dir1.path().join("does-not-exist");
+        let e = settings(&common(), SeedFile::default(), Some("c".into()), Some("pk".into()), None, None, vec![missing])
+            .err()
+            .unwrap();
+        assert_eq!(e.code, Exit::Usage);
+    }
+
+    #[test]
     fn stale_status_exits_with_2() {
         let dir = tempfile::tempdir().unwrap();
         let st = Status {

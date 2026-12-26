@@ -339,6 +339,9 @@ async fn doc(
     linger: bool,
 ) -> Result<(), Failure> {
     const MAX: u64 = qbl_core::channel::doc::MAX_DOC_BYTES;
+    if !qbl_core::channel::doc::valid_kind(kind) {
+        return Err(qbl_core::channel::ChannelError::InvalidKind.into());
+    }
     let key = load_key(key_path)?;
     let size = std::fs::metadata(file)
         .map_err(|e| Failure::usage(format!("{}: {e}", file.display())))?
@@ -353,6 +356,16 @@ async fn doc(
         });
     }
     let content = std::fs::read(file)?;
+    if content.len() as u64 > MAX {
+        let size = content.len() as u64;
+        return Err(Failure {
+            code: qbl_tools::common::Exit::Check,
+            message: format!(
+                "{} is {size} bytes, a document is at most {MAX}: put the file in `qbl-seed --blobs <dir>` and refer to its hash (qbl-publish hash) from the document",
+                file.display()
+            ),
+        });
+    }
     let ch = open(common, channel, &key).await?;
     let result = async {
         let answered = ch.refresh(Duration::from_secs(30)).await.is_ok();

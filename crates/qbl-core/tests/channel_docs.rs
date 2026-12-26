@@ -133,10 +133,34 @@ async fn publish_receive_forgeries_and_seq() {
         blake3: *blake3::hash(b"evil").as_bytes(),
     };
     let honest = SignedDoc::sign(&w.key, &mine);
-    let manifest_sig = SignedDoc { payload: honest.payload.clone(), signature: vec![1; 64] };
-    forger.debug_broadcast_doc("catalog", manifest_sig, 10_003).await;
+    let unsigned = SignedDoc { payload: honest.payload.clone(), signature: Vec::new() };
+    forger.debug_broadcast_doc("catalog", unsigned, 10_003).await;
+    let real_manifest = qbl_core::channel::manifest::SignedManifest::sign(
+        &w.key,
+        &qbl_core::channel::manifest::ManifestV1 {
+            channel: client.topic(),
+            version: "1.0.0".into(),
+            build_id: String::new(),
+            file_name: "a.zip".into(),
+            size: 4,
+            blake3: [0; 32],
+            collection_root: [0; 32],
+            notes: String::new(),
+            published_at: 1,
+        },
+    );
+    let manifest_body_and_sig = SignedDoc {
+        payload: real_manifest.payload,
+        signature: real_manifest.signature.clone(),
+    };
+    let manifest_sig_on_doc = SignedDoc {
+        payload: honest.payload.clone(),
+        signature: real_manifest.signature,
+    };
+    forger.debug_broadcast_doc("catalog", manifest_body_and_sig, 10_004).await;
+    forger.debug_broadcast_doc("catalog", manifest_sig_on_doc, 10_005).await;
     // The outer kind must equal the signed one.
-    forger.debug_broadcast_doc("marks", honest, 10_004).await;
+    forger.debug_broadcast_doc("marks", honest, 10_006).await;
     assert_eq!(next_doc_event(&mut events, Duration::from_secs(5)).await, None);
     assert_eq!(client.document("catalog").as_deref(), Some(&b"v2"[..]));
     assert_eq!(client.document("marks"), None);
@@ -204,7 +228,7 @@ async fn offline_publisher_seed_serves_and_restart_keeps() {
     let pub_ch = w.open(&p, ChannelRole::Publisher, &[]).await;
     let seed = w.open(&s, ChannelRole::Seed, &[&p]).await;
     wait_until(TIMEOUT, || async { seed.sources() >= 1 && pub_ch.sources() >= 1 }).await;
-    let content = vec![42u8; 1024 * 1024];
+    let content = vec![42u8; qbl_core::channel::doc::MAX_DOC_BYTES as usize];
     let out = pub_ch.publish_doc(&w.key, "catalog", content.clone(), None).await.unwrap();
     let holder = pub_ch.wait_doc_replicated("catalog", out.seq, Some(TIMEOUT)).await.unwrap();
     assert_eq!(holder, s.endpoint_id());

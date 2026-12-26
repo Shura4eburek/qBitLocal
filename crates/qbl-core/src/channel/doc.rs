@@ -203,9 +203,10 @@ mod tests {
         assert_eq!(no_sig.verify(&[1; 32], &pk, "catalog"), Err(DocReject::Signature));
     }
 
-    /// A manifest signature over the same payload is not a document signature.
+    /// A manifest signature over the same payload is not a document signature, and vice versa.
     #[test]
     fn manifest_signature_is_not_a_doc_signature() {
+        use crate::channel::manifest::{ManifestV1, Reject, SignedManifest};
         let key = PublisherSecret::generate();
         let s = SignedDoc::sign(&key, &doc([1; 32], "catalog", 1, b"x"));
         let forged = SignedDoc {
@@ -215,6 +216,25 @@ mod tests {
                 .to_vec(),
         };
         assert_eq!(forged.verify(&[1; 32], &key.public(), "catalog"), Err(DocReject::Signature));
+
+        let m = ManifestV1 {
+            channel: [1; 32],
+            version: "1.0.0".into(),
+            build_id: String::new(),
+            file_name: "app.zip".into(),
+            size: 10,
+            blake3: [2; 32],
+            collection_root: [3; 32],
+            notes: String::new(),
+            published_at: 1,
+        };
+        let mut payload = vec![FORMAT_V1];
+        payload.extend(postcard::to_stdvec(&m).unwrap());
+        let forged_manifest = SignedManifest {
+            signature: key.sign_raw(&[SIGN_CONTEXT, &payload].concat()).to_vec(),
+            payload,
+        };
+        assert_eq!(forged_manifest.verify(&[1; 32], &key.public()), Err(Reject::Signature));
     }
 
     #[test]

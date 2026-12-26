@@ -126,3 +126,67 @@ fn publish_rejects_version_not_greater_or_conflicting() {
     );
     assert_eq!(code(&conflict), 3, "stderr: {}", stderr(&conflict));
 }
+
+#[test]
+fn hash_and_doc_validation_and_seq_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = dir.path().join("setup");
+    let key = dir.path().join("publisher.key");
+    let key_s = key.to_str().unwrap();
+    assert_eq!(code(&run(&setup, &["keygen", "--out", key_s])), 0);
+    let created = run(&setup, &["--json", "channel", "new", "--key", key_s]);
+    assert_eq!(code(&created), 0, "stderr: {}", stderr(&created));
+    let info: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let channel = info["channel"].as_str().unwrap().to_owned();
+
+    let doc_a = archive(dir.path(), "a.json", 3);
+    let doc_b = archive(dir.path(), "b.json", 5);
+    let expected_hash = blake3::hash(&std::fs::read(&doc_a).unwrap()).to_hex().to_string();
+    let expected_size = std::fs::metadata(&doc_a).unwrap().len();
+    let (a_s, b_s) = (doc_a.to_str().unwrap(), doc_b.to_str().unwrap());
+
+    // `hash` text and JSON output.
+    let h_txt = run(&setup, &["hash", a_s]);
+    assert_eq!(code(&h_txt), 0, "stderr: {}", stderr(&h_txt));
+    let stdout = String::from_utf8_lossy(&h_txt.stdout);
+    assert!(stdout.contains(&expected_hash) && stdout.contains(&expected_size.to_string()), "{stdout}");
+    let h_json = run(&setup, &["--json", "hash", a_s]);
+    assert_eq!(code(&h_json), 0, "stderr: {}", stderr(&h_json));
+    let hj: serde_json::Value = serde_json::from_slice(&h_json.stdout).unwrap();
+    assert_eq!(hj["blake3"].as_str(), Some(expected_hash.as_str()));
+    assert_eq!(hj["size"].as_u64(), Some(expected_size));
+
+    // Invalid kind (exit 1) and oversized document (exit 3 + --blobs hint), both instant.
+    let bad_kind = run(&setup, &["doc", "BadKind", a_s, "--channel", &channel, "--key", key_s]);
+    assert_eq!(code(&bad_kind), 1, "stderr: {}", stderr(&bad_kind));
+    let big = dir.path().join("big.bin");
+    std::fs::write(&big, vec![0u8; 4 * 1024 * 1024 + 1]).unwrap();
+    let too_big = run(&setup, &["doc", "catalog", big.to_str().unwrap(), "--channel", &channel, "--key", key_s]);
+    assert_eq!(code(&too_big), 3, "stderr: {}", stderr(&too_big));
+    assert!(stderr(&too_big).contains("--blobs"), "stderr: {}", stderr(&too_big));
+
+    // Offline refresh calls run in parallel across two isolated data dirs.
+    let data_no_seq = dir.path().join("no_seq");
+    let data_seq = dir.path().join("seq");
+    std::thread::scope(|s| {
+        let ch = &channel;
+        s.spawn(|| {
+            let no_seq = run(&data_no_seq, &["doc", "catalog", a_s, "--channel", ch, "--key", key_s, "--wait-timeout", "1s"]);
+            assert_eq!(code(&no_seq), 1, "stderr: {}", stderr(&no_seq));
+            let st = run(&data_no_seq, &["doc-status", "--channel", ch, "--key", key_s]);
+            assert_eq!(code(&st), 0, "stderr: {}", stderr(&st));
+            let stdout = String::from_utf8_lossy(&st.stdout);
+            assert!(stdout.contains("no documents"), "{stdout}");
+        });
+        s.spawn(|| {
+            let first = run(&data_seq, &["doc", "catalog", a_s, "--channel", ch, "--key", key_s, "--seq", "2", "--wait-timeout", "1s"]);
+            assert_eq!(code(&first), 2, "stderr: {}", stderr(&first));
+            let lower = run(&data_seq, &["doc", "catalog", b_s, "--channel", ch, "--key", key_s, "--seq", "1", "--wait-timeout", "1s"]);
+            assert_eq!(code(&lower), 3, "stderr: {}", stderr(&lower));
+            let diff = run(&data_seq, &["doc", "catalog", b_s, "--channel", ch, "--key", key_s, "--seq", "2", "--wait-timeout", "1s"]);
+            assert_eq!(code(&diff), 3, "stderr: {}", stderr(&diff));
+            let same = run(&data_seq, &["doc", "catalog", a_s, "--channel", ch, "--key", key_s, "--seq", "2", "--wait-timeout", "1s"]);
+            assert_eq!(code(&same), 2, "stderr: {}", stderr(&same));
+        });
+    });
+}

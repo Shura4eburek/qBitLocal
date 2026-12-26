@@ -96,6 +96,8 @@ struct Live {
     last_publish: Option<Instant>,
     /// Update channel: only `Release` events signed by this publisher are accepted.
     channel: Option<ChannelLive>,
+    /// How long presence and announcements stay valid (overridden by tests).
+    presence_ttl: Duration,
 }
 
 /// Channel part of a [`Live`] (specs/002-update-channel, research R1).
@@ -154,6 +156,7 @@ impl Live {
             files: HashMap::new(),
             last_publish: None,
             channel: None,
+            presence_ttl: PRESENCE_TTL,
         }
     }
 
@@ -161,7 +164,7 @@ impl Live {
         let now = Instant::now();
         self.presence
             .iter()
-            .filter(|(_, (_, seen))| now.duration_since(*seen) < PRESENCE_TTL)
+            .filter(|(_, (_, seen))| now.duration_since(*seen) < self.presence_ttl)
             .map(|(id, _)| *id)
             .collect()
     }
@@ -198,12 +201,18 @@ impl Live {
                 Body::Document { kind, doc } => match doc.verify(&self.topic, &ch.publisher, kind) {
                     Ok(d) => {
                         // Only a header better than the best one of its kind (spec FR-004).
+                        if ch.seen_docs.contains(&doc.id()) {
+                            return false;
+                        }
                         let rank = (d.seq, doc.body());
-                        !ch.seen_docs.contains(&doc.id())
-                            && ch
-                                .doc_best
-                                .get(kind)
-                                .is_none_or(|(best, _)| crate::channel::doc::better(rank, *best))
+                        match ch.doc_best.get(kind) {
+                            Some((best, _)) if rank == *best => false,
+                            Some((best, _)) if !crate::channel::doc::better(rank, *best) => {
+                                tracing::info!(kind, seq = d.seq, reason = "stale", "doc.rejected");
+                                false
+                            }
+                            _ => true,
+                        }
                     }
                     Err(reason) => {
                         tracing::warn!(reason = reason.as_str(), "doc.rejected");
@@ -665,8 +674,9 @@ impl Rooms {
                 return;
             };
             let nickname: String = nickname.chars().take(64).collect();
+            let ttl = live.presence_ttl;
             let prev = live.presence.insert(id, (nickname.clone(), Instant::now()));
-            prev.is_none_or(|(n, seen)| n != nickname || seen.elapsed() >= PRESENCE_TTL)
+            prev.is_none_or(|(n, seen)| n != nickname || seen.elapsed() >= ttl)
         };
         self.remember_peer(secret, id);
         if changed {
@@ -692,7 +702,7 @@ impl Rooms {
         if let Some(live) = rooms.get(&secret.0) {
             let now = Instant::now();
             for (id, (nick, seen)) in &live.presence {
-                if now.duration_since(*seen) < PRESENCE_TTL {
+                if now.duration_since(*seen) < live.presence_ttl {
                     out.push(OnlinePeer {
                         endpoint_id: id.to_string(),
                         nickname: nick.clone(),
@@ -1168,11 +1178,12 @@ impl Rooms {
                 let Some(live) = rooms.get_mut(&secret.0) else {
                     continue;
                 };
+                let ttl = live.presence_ttl;
                 let before = live.presence.len();
                 live.presence
-                    .retain(|_, (_, seen)| seen.elapsed() < PRESENCE_TTL);
+                    .retain(|_, (_, seen)| seen.elapsed() < ttl);
                 if let Some(ch) = live.channel.as_mut() {
-                    ch.announces.retain(|_, (_, seen)| seen.elapsed() < PRESENCE_TTL);
+                    ch.announces.retain(|_, (_, seen)| seen.elapsed() < ttl);
                 }
                 let publish = live.last_publish.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY);
                 (live.presence.len() != before, publish)
@@ -1407,11 +1418,19 @@ impl Rooms {
         let rooms = self.shared.lock();
         let Some(live) = rooms.get(&secret.0) else { return Vec::new() };
         let Some(ch) = &live.channel else { return Vec::new() };
+        let ttl = live.presence_ttl;
         ch.announces
             .iter()
-            .filter(|(_, (_, seen))| seen.elapsed() < PRESENCE_TTL)
+            .filter(|(_, (_, seen))| seen.elapsed() < ttl)
             .map(|(id, (a, seen))| (*id, a.clone(), *seen))
             .collect()
+    }
+
+    /// Test hook: sets the expiry time of presence and announcements for this room.
+    pub(crate) fn debug_set_presence_ttl(&self, secret: &RoomSecret, ttl: Duration) {
+        if let Some(live) = self.shared.lock().get_mut(&secret.0) {
+            live.presence_ttl = ttl;
+        }
     }
 
     /// The check of the blob gate: `peer` online in the channel room (research R4).
@@ -1788,6 +1807,8 @@ mod tests {
     #[test]
     fn fixtures_v002_roundtrip() {
         let (presence, event) = v002_messages();
+        let secret = RoomSecret([3; 16]);
+        let publisher = PublisherSecret::from_hex(&"02".repeat(32)).unwrap().public();
         for (name, msg) in [("presence.bin", presence), ("release_event.bin", event)] {
             let bytes = postcard::to_stdvec(&msg).unwrap();
             let path = fixture(name);
@@ -1799,6 +1820,15 @@ mod tests {
             assert_eq!(bytes, stored, "{name}: encoding changed");
             let decoded: RoomMsg = postcard::from_bytes(&stored).unwrap();
             assert_eq!(postcard::to_stdvec(&decoded).unwrap(), stored, "{name}: roundtrip");
+            if let RoomMsg::Event(signed) = &decoded {
+                let ev = signed.verify(&[3; 32]).expect("002 release event verifies");
+                let Body::Release { manifest } = ev.ev.body else {
+                    panic!("expected Release");
+                };
+                assert!(manifest.verify(&[3; 32], &publisher).is_ok());
+            }
+            let sealed = seal_msg(&secret, &decoded);
+            assert!(open_msg(&secret, &sealed).is_some(), "{name}: seal/open roundtrip");
         }
     }
 
@@ -1870,6 +1900,66 @@ mod tests {
             let bytes = postcard::to_stdvec(&m).unwrap();
             assert!(postcard::from_bytes::<v002::RoomMsg>(&bytes).is_ok());
         }
+    }
+
+    /// A `qbl/room-sync/1` page containing a 002 `Release` and a 003 `Document` (with an
+    /// older header deleted) lets a 002 decoder skip the document and still read the release.
+    #[test]
+    fn v002_sync_batch_with_003_document_still_delivers_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(dir.path()).unwrap();
+        let publisher = PublisherSecret::from_hex(&"02".repeat(32)).unwrap();
+        let (mut live, _rx) = channel_live(publisher.public());
+        let secret = live.secret;
+        // Use the channel topic captured in `release_event.bin` so the manifest verifies verbatim.
+        live.topic = [3; 32];
+        let topic = live.topic;
+        let relay = SecretKey::from_bytes(&[1; 32]);
+
+        let raw_release = std::fs::read(fixture("release_event.bin")).unwrap();
+        let RoomMsg::Event(v002_ev) = postcard::from_bytes(&raw_release).unwrap() else {
+            panic!("expected Event");
+        };
+        let v002_body = v002_ev.verify(&[3; 32]).unwrap().ev.body;
+        let rel_ev = event(topic, &relay, 1, v002_body);
+        assert!(live.admits(&rel_ev));
+        live.apply(&rel_ev);
+        db.append_room_event(&secret.0, EventKey { lamport: rel_ev.ev.lamport, id: rel_ev.id }, &rel_ev.signed).unwrap();
+
+        let mk_doc = |seq: u64, lamport: u64| {
+            let doc = crate::channel::doc::SignedDoc::sign(
+                &publisher,
+                &crate::channel::doc::DocV1 { channel: topic, kind: "catalog".into(), seq, size: 2, blake3: [0; 32] },
+            );
+            event(topic, &relay, lamport, Body::Document { kind: "catalog".into(), doc })
+        };
+        for ev in [mk_doc(1, 2), mk_doc(2, 3)] {
+            assert!(live.admits(&ev));
+            let replaced = live.channel.as_ref().unwrap().doc_best.get("catalog").map(|(_, k)| *k);
+            let key = EventKey { lamport: ev.ev.lamport, id: ev.id };
+            db.append_room_event(&secret.0, key, &ev.signed).unwrap();
+            live.apply(&ev);
+            if let Some(old) = replaced {
+                db.delete_room_event(&secret.0, &old).unwrap();
+            }
+        }
+
+        let batch: Vec<(EventKey, SignedEvent)> = db.room_events_after(&secret.0, None, 1000).unwrap();
+        assert_eq!(batch.len(), 2, "one release and one document header remain");
+        let mut releases = 0;
+        let mut skipped_docs = 0;
+        for (_, signed) in &batch {
+            match postcard::from_bytes::<v002::Unsigned>(&signed.payload) {
+                Ok(u) => {
+                    if let v002::Body::Release { manifest } = u.body {
+                        assert!(manifest.verify(&topic, &publisher.public()).is_ok());
+                        releases += 1;
+                    }
+                }
+                Err(_) => skipped_docs += 1,
+            }
+        }
+        assert_eq!((releases, skipped_docs), (1, 1));
     }
 
     /// Equal seq: the same header wins whatever the order of arrival (spec FR-004).

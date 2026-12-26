@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use iroh::EndpointId;
 use iroh_blobs::api::Store as BlobStore;
 use iroh_blobs::api::blobs::{AddPathOptions, ExportMode, ExportOptions};
-use iroh_blobs::api::downloader::DownloadProgressItem;
+use iroh_blobs::api::remote::GetProgressItem;
+use iroh_blobs::get::GetError;
+use iroh_blobs::get::fsm::DecodeError;
 use iroh_blobs::api::proto::{AddProgressItem, ImportMode};
 use iroh_blobs::protocol::GetRequest;
 use iroh_blobs::store::fs::FsStore;
@@ -27,6 +29,8 @@ use super::http::{UrlErr, fetch_url};
 use super::{Channel, ChannelError, ChannelResult};
 use crate::store::BlobFileRecord;
 
+/// Connect timeout for a single blob source.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// A source that sends nothing for this long is left for the next one.
 const SOURCE_IDLE: Duration = Duration::from_secs(30);
 /// Pause before the one retry of a source that refused us (it may not see us online yet).
@@ -78,7 +82,19 @@ pub(crate) struct DirState {
 
 pub(crate) enum FetchErr {
     NoSources,
+    /// At least one source sent bytes that failed Bao hash verification.
+    Mismatch,
     Cancelled,
+}
+
+fn is_hash_mismatch(err: &GetError) -> bool {
+    matches!(
+        err,
+        GetError::Decode {
+            source: DecodeError::ParentHashMismatch { .. } | DecodeError::LeafHashMismatch { .. },
+            ..
+        }
+    )
 }
 
 /// Bytes per second over the whole transfer.
@@ -180,44 +196,77 @@ impl Channel {
         store: &BlobStore,
         hash: Hash,
         sources: &[EndpointId],
+        source_kind: &'static str,
         token: &CancellationToken,
         on_progress: &(dyn Fn(u64, EndpointId) + Send + Sync),
     ) -> Result<EndpointId, FetchErr> {
         let endpoint = self.shared.node.inner.endpoint.clone();
         let request = GetRequest::blob(hash);
+        let mut mismatch = false;
         for &peer in sources {
             for attempt in 0..2 {
                 if token.is_cancelled() {
                     return Err(FetchErr::Cancelled);
                 }
-                let before = local_bytes(store, &request).await;
-                let mut stream = match store.downloader(&endpoint).download(request.clone(), vec![peer]).stream().await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::debug!(%peer, "blob download start: {e}");
-                        break;
-                    }
+                let Ok(local) = store.remote().local_for_request(request.clone()).await else {
+                    break;
                 };
-                loop {
-                    let item = tokio::select! {
-                        _ = token.cancelled() => return Err(FetchErr::Cancelled),
-                        item = tokio::time::timeout(SOURCE_IDLE, stream.next()) => item,
-                    };
-                    match item {
-                        Err(_) => {
-                            tracing::debug!(%peer, "blob source idle");
+                if local.is_complete() {
+                    return Ok(peer);
+                }
+                let before = local.local_bytes();
+                let missing = local.missing();
+                let conn = tokio::select! {
+                    _ = token.cancelled() => return Err(FetchErr::Cancelled),
+                    res = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(peer, iroh_blobs::ALPN)) => match res {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(e)) => {
+                            tracing::debug!(%peer, "blob connect: {e}");
                             break;
                         }
-                        Ok(None) => break,
-                        Ok(Some(DownloadProgressItem::Progress(n))) => on_progress(n, peer),
-                        Ok(Some(DownloadProgressItem::Error(e))) => {
-                            tracing::debug!(%peer, "blob source error: {e}");
+                        Err(_) => {
+                            tracing::debug!(%peer, "blob connect timeout");
+                            break;
                         }
-                        Ok(Some(_)) => {}
+                    }
+                };
+                let mut bad_data = false;
+                {
+                    let stream = store.remote().execute_get(conn.clone(), missing).stream();
+                    tokio::pin!(stream);
+                    loop {
+                        let item = tokio::select! {
+                            _ = token.cancelled() => {
+                                conn.close(0u32.into(), b"cancelled");
+                                return Err(FetchErr::Cancelled);
+                            }
+                            item = tokio::time::timeout(SOURCE_IDLE, stream.next()) => item,
+                        };
+                        match item {
+                            Err(_) => {
+                                tracing::debug!(%peer, "blob source idle");
+                                break;
+                            }
+                            Ok(None) | Ok(Some(GetProgressItem::Done(_))) => break,
+                            Ok(Some(GetProgressItem::Progress(x))) => on_progress(before + x, peer),
+                            Ok(Some(GetProgressItem::Error(e))) => {
+                                if is_hash_mismatch(&e) {
+                                    bad_data = true;
+                                    mismatch = true;
+                                }
+                                tracing::debug!(%peer, "blob source error: {e}");
+                                break;
+                            }
+                        }
                     }
                 }
+                conn.close(0u32.into(), b"done");
                 if is_complete(store, &request).await {
                     return Ok(peer);
+                }
+                if bad_data {
+                    tracing::warn!(%hash, source = source_kind, %peer, "blob.mismatch");
+                    break;
                 }
                 let progressed = local_bytes(store, &request).await > before;
                 if attempt == 0 && !progressed {
@@ -232,7 +281,7 @@ impl Channel {
                 }
             }
         }
-        Err(FetchErr::NoSources)
+        Err(if mismatch { FetchErr::Mismatch } else { FetchErr::NoSources })
     }
 
     /// Downloads the file `hash` of `size` bytes to `dest` (a file path): mirrors, then
@@ -297,7 +346,7 @@ impl Channel {
         let part = part_path(dest);
         if size == 0 && hash == Hash::new(b"") {
             tokio::fs::write(&part, b"").await?;
-            tokio::fs::rename(&part, dest).await?;
+            rename_part(&part, dest).await?;
             progress(BlobProgress { hash, downloaded: 0, total: 0, bytes_per_sec: 0, source: BlobSource::Local });
             return Ok(dest.to_path_buf());
         }
@@ -324,14 +373,25 @@ impl Channel {
                         let done = n.min(size);
                         progress(BlobProgress { hash, downloaded: done, total: size, bytes_per_sec: meter.rate(done), source });
                     };
-                    match self.fetch_raw(store.as_ref(), hash, &list, token, &report).await {
+                    let source_kind = if tier { "mirror" } else { "peer" };
+                    match self.fetch_raw(store.as_ref(), hash, &list, source_kind, token, &report).await {
                         Ok(peer) => {
-                            tracing::info!(%hash, source = if tier { "mirror" } else { "peer" }, %peer, "blob.fetch");
                             // A mismatch here means a wrong `size` (the blob itself is
                             // verified by construction); the URLs may still have the file.
-                            return export_checked(store.as_ref(), hash, size, &part, dest).await.map(Some);
+                            match export_checked(store.as_ref(), hash, size, &part, dest).await {
+                                Ok(()) => {
+                                    tracing::info!(%hash, source = source_kind, %peer, "blob.fetch");
+                                    return Ok(Some(()));
+                                }
+                                Err(ChannelError::HashMismatch) => {
+                                    tracing::warn!(%hash, source = source_kind, %peer, "blob.mismatch");
+                                    return Err(ChannelError::HashMismatch);
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                         Err(FetchErr::Cancelled) => return Err(ChannelError::Cancelled),
+                        Err(FetchErr::Mismatch) => bad = true,
                         Err(FetchErr::NoSources) => {}
                     }
                 }
@@ -340,7 +400,10 @@ impl Channel {
             .await;
             let _ = store.shutdown().await;
             drop(store);
-            let _ = tokio::fs::remove_dir_all(&dir).await;
+            if tokio::fs::remove_dir_all(&dir).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+            }
             match result {
                 Ok(Some(())) => return Ok(dest.to_path_buf()),
                 Ok(None) => {}
@@ -361,12 +424,12 @@ impl Channel {
             };
             match fetch_url(url, size, *hash.as_bytes(), &part, token, &report).await {
                 Ok(()) => {
-                    tokio::fs::rename(&part, dest).await?;
+                    rename_part(&part, dest).await?;
                     tracing::info!(%hash, source = "url", "blob.fetch");
                     return Ok(dest.to_path_buf());
                 }
                 Err(UrlErr::Mismatch) => {
-                    tracing::warn!(%hash, url, "blob.mismatch source=url");
+                    tracing::warn!(%hash, source = "url", url, "blob.mismatch");
                     bad = true;
                 }
                 Err(UrlErr::Cancelled) => return Err(ChannelError::Cancelled),
@@ -566,7 +629,11 @@ impl Channel {
             .values()
             .any(|d| d.files.values().any(|(h, _, _)| h == hash));
         if !still {
-            self.shared.node.inner.provider.unprovide_blob(hash, Some(&self.shared.room.0));
+            if self.is_current_doc_hash(hash) {
+                self.shared.node.inner.provider.provide_blob(*hash, self.shared.room.0, None);
+            } else {
+                self.shared.node.inner.provider.unprovide_blob(hash, Some(&self.shared.room.0));
+            }
         }
     }
 
@@ -644,7 +711,11 @@ impl Channel {
         dirs.clear();
         drop(dirs);
         for h in hashes {
-            self.shared.node.inner.provider.unprovide_blob(&h, Some(&self.shared.room.0));
+            if self.is_current_doc_hash(&h) {
+                self.shared.node.inner.provider.provide_blob(h, self.shared.room.0, None);
+            } else {
+                self.shared.node.inner.provider.unprovide_blob(&h, Some(&self.shared.room.0));
+            }
         }
     }
 }
@@ -666,6 +737,14 @@ async fn is_complete(store: &BlobStore, request: &GetRequest) -> bool {
         .is_ok_and(|l| l.is_complete())
 }
 
+async fn rename_part(part: &Path, dest: &Path) -> ChannelResult<()> {
+    if let Err(e) = tokio::fs::rename(part, dest).await {
+        let _ = tokio::fs::remove_file(part).await;
+        return Err(ChannelError::Io(e));
+    }
+    Ok(())
+}
+
 /// Exports a complete blob to `part`, checks size and BLAKE3, renames it over `dest`.
 async fn export_checked(store: &BlobStore, hash: Hash, size: u64, part: &Path, dest: &Path) -> ChannelResult<()> {
     let _ = tokio::fs::remove_file(part).await;
@@ -682,8 +761,7 @@ async fn export_checked(store: &BlobStore, hash: Hash, size: u64, part: &Path, d
         let _ = tokio::fs::remove_file(part).await;
         return Err(ChannelError::HashMismatch);
     }
-    tokio::fs::rename(part, dest).await?;
-    Ok(())
+    rename_part(part, dest).await
 }
 
 /// Shared state for the parts of a channel added by 003.
@@ -710,6 +788,12 @@ impl Channel {
     pub async fn debug_fetch_from(&self, hash: Hash, peer: EndpointId) -> bool {
         let store = iroh_blobs::store::mem::MemStore::new();
         let token = CancellationToken::new();
-        self.fetch_raw(store.as_ref(), hash, &[peer], &token, &|_, _| {}).await.is_ok()
+        self.fetch_raw(store.as_ref(), hash, &[peer], "debug", &token, &|_, _| {}).await.is_ok()
+    }
+
+    /// Test hook: bytes sent by this node's provider for `hash`.
+    #[doc(hidden)]
+    pub fn debug_sent_bytes(&self, hash: Hash) -> u64 {
+        self.shared.node.inner.provider.sent_bytes_of(hash)
     }
 }

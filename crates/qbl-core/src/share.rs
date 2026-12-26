@@ -419,14 +419,22 @@ impl Provider {
             last_check: Instant::now(),
         });
         p.channels.insert(channel);
-        if let Some((path, size, mtime_ns)) = file {
-            p.file = Some(FileStamp {
-                name: path.to_string_lossy().into_owned(),
-                path,
-                size,
-                mtime_ns,
-            });
-        }
+        p.file = file.map(|(path, size, mtime_ns)| FileStamp {
+            name: path.to_string_lossy().into_owned(),
+            path,
+            size,
+            mtime_ns,
+        });
+    }
+
+    /// Total bytes sent to any peer for `hash` (tests: verify resume did not re-fetch).
+    pub(crate) fn sent_bytes_of(&self, hash: Hash) -> u64 {
+        self.lock()
+            .sent_by
+            .iter()
+            .filter(|((_, r), _)| *r == hash)
+            .map(|(_, v)| *v)
+            .sum()
     }
 
     /// Stops serving `hash` for `channel` (for every channel if `None`).
@@ -743,54 +751,73 @@ impl Provider {
 
     /// Decides whether a request for `hash` is served and remembers it for statistics.
     async fn authorize(&self, conn: u64, request: u64, hash: Hash) -> Verdict {
-        let channel_blob = {
-            let st = self.lock();
-            st.provided.contains_key(&hash)
-                && !st.shares.contains_key(&hash)
-                && !st.partial.contains_key(&hash)
-                && !st.members.contains_key(&hash)
-        };
-        if channel_blob {
-            return self.authorize_channel(conn, request, hash).await;
+        enum Lookup {
+            Share(Hash, Option<Vec<FileStamp>>),
+            Channel,
+            Done(Verdict),
         }
-        let (root, recheck) = {
+        let lookup = {
             let mut st = self.lock();
             let partial = !st.shares.contains_key(&hash) && st.partial.contains_key(&hash);
             let root = if st.shares.contains_key(&hash) || partial {
-                hash
-            } else if let Some(root) = st.members.get(&hash) {
-                *root
+                Some(hash)
             } else {
-                return Verdict::Denied;
+                st.members.get(&hash).copied()
             };
-            match st.shares.get(&root) {
-                Some(live) if live.rec.state == ShareState::Active => {}
-                _ if partial => {}
-                _ => return Verdict::Denied,
-            }
-            if let Some(peer) = st.conns.get(&conn).and_then(|c| c.peer) {
-                let active = st.active_peers(root);
-                let max = st.limits.max_peers_per_share;
-                if !st.gate.may_request(root, peer, &active, max, Instant::now()) {
-                    return Verdict::Busy;
+            let active = root.is_some_and(|r| {
+                st.shares.get(&r).is_some_and(|live| live.rec.state == ShareState::Active)
+                    || (partial && r == hash)
+            });
+            match root.filter(|_| active) {
+                None => {
+                    // Fall back to channel blobs even if the same hash belongs to a paused/stopped share.
+                    if st.provided.contains_key(&hash) {
+                        Lookup::Channel
+                    } else {
+                        Lookup::Done(Verdict::Denied)
+                    }
                 }
-                st.gate.activated(root, peer);
+                Some(root) => {
+                    let mut busy = false;
+                    if let Some(peer) = st.conns.get(&conn).and_then(|c| c.peer) {
+                        let active = st.active_peers(root);
+                        let max = st.limits.max_peers_per_share;
+                        if !st.gate.may_request(root, peer, &active, max, Instant::now()) {
+                            busy = true;
+                        } else {
+                            st.gate.activated(root, peer);
+                        }
+                    }
+                    if busy {
+                        Lookup::Done(Verdict::Busy)
+                    } else {
+                        if let Some(c) = st.conns.get_mut(&conn) {
+                            c.last_active = Instant::now();
+                        }
+                        match st.shares.get_mut(&root) {
+                            None => {
+                                // A partial download: no source files to recheck.
+                                st.requests.insert((conn, request), root);
+                                Lookup::Done(Verdict::Serve)
+                            }
+                            Some(live) => {
+                                let recheck = if !live.stamps.is_empty() && live.last_check.elapsed() >= RECHECK_EVERY {
+                                    live.last_check = Instant::now();
+                                    Some(live.stamps.clone())
+                                } else {
+                                    None
+                                };
+                                Lookup::Share(root, recheck)
+                            }
+                        }
+                    }
+                }
             }
-            if let Some(c) = st.conns.get_mut(&conn) {
-                c.last_active = Instant::now();
-            }
-            let Some(live) = st.shares.get_mut(&root) else {
-                // A partial download: no source files to recheck.
-                st.requests.insert((conn, request), root);
-                return Verdict::Serve;
-            };
-            let recheck = if !live.stamps.is_empty() && live.last_check.elapsed() >= RECHECK_EVERY {
-                live.last_check = Instant::now();
-                Some(live.stamps.clone())
-            } else {
-                None
-            };
-            (root, recheck)
+        };
+        let (root, recheck) = match lookup {
+            Lookup::Share(r, rec) => (r, rec),
+            Lookup::Channel => return self.authorize_channel(conn, request, hash).await,
+            Lookup::Done(v) => return v,
         };
         if let Some(stamps) = recheck {
             let verdict = blocking(move || Ok(check_stamps(&stamps)))

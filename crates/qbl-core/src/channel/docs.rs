@@ -253,11 +253,20 @@ impl Channel {
             .local_for_request(GetRequest::blob(content))
             .await
             .is_ok_and(|l| l.is_complete());
-        let ok = complete || self.fetch_raw(&store, content, &sources, &token, &|_, _| {}).await.is_ok();
+        let (ok, raw_mismatch) = if complete {
+            (true, false)
+        } else {
+            match self.fetch_raw(&store, content, &sources, "doc", &token, &|_, _| {}).await {
+                Ok(_) => (true, false),
+                Err(super::blob::FetchErr::Mismatch) => (false, true),
+                Err(_) => (false, false),
+            }
+        };
         let bytes = if ok { store.blobs().get_bytes(content).await.ok() } else { None };
         let bytes = bytes.filter(|b| b.len() as u64 == header.size);
         let Some(bytes) = bytes else {
-            tracing::info!(kind, seq = header.seq, sources = sources.len(), "doc.fetch.failed");
+            let reason = if ok || raw_mismatch { "content" } else { "no_sources" };
+            tracing::info!(kind, seq = header.seq, reason, sources = sources.len(), "doc.fetch.failed");
             let mut docs = self.shared.ext.docs.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(p) = docs.get_mut(kind).and_then(|rt| rt.pending.as_mut()) {
                 p.fetching = false;
@@ -302,14 +311,24 @@ impl Channel {
         let _ = self.shared.events.send(ChannelEvent::Document { kind: kind.to_owned() });
     }
 
+    /// Whether `hash` is the content of any current document in this channel.
+    pub(crate) fn is_current_doc_hash(&self, hash: &Hash) -> bool {
+        let docs = self.shared.ext.docs.lock().unwrap_or_else(PoisonError::into_inner);
+        docs.values().any(|rt| rt.current.as_ref().is_some_and(|c| c.header.blake3 == *hash.as_bytes()))
+    }
+
     /// Stops serving the document contents (close).
     pub(crate) fn stop_docs(&self) {
         let hashes: Vec<[u8; 32]> = {
             let docs = self.shared.ext.docs.lock().unwrap_or_else(PoisonError::into_inner);
             docs.values().filter_map(|d| d.current.as_ref().map(|c| c.header.blake3)).collect()
         };
+        let provided = self.provided_hashes();
         for h in hashes {
-            self.shared.node.inner.provider.unprovide_blob(&Hash::from_bytes(h), Some(&self.shared.room.0));
+            let hash = Hash::from_bytes(h);
+            if !provided.contains(&hash) {
+                self.shared.node.inner.provider.unprovide_blob(&hash, Some(&self.shared.room.0));
+            }
         }
     }
 

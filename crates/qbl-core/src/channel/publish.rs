@@ -252,6 +252,7 @@ impl Channel {
             && s == seq
         {
             if body == signed.body() {
+                self.push_announce(true).await;
                 return Ok(DocOutcome { kind: kind.into(), seq, size, blake3: Hash::from_bytes(blake3), published: false });
             }
             return Err(ChannelError::SeqNotGreater { kind: kind.into(), seq, latest: s });
@@ -386,6 +387,12 @@ impl Channel {
             .into_iter()
             .map(|(id, a, _)| (id, a.mirror))
             .collect()
+    }
+
+    /// Test hook: sets the expiry time of presence and announcements for this channel.
+    #[doc(hidden)]
+    pub fn debug_set_presence_ttl(&self, ttl: Duration) {
+        self.shared.node.inner.rooms.debug_set_presence_ttl(&self.shared.room, ttl);
     }
 
     /// Test hook: whether a member announces `hash` (exactly or by the Bloom filter).

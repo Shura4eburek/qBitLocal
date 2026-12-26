@@ -5,7 +5,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -230,30 +230,139 @@ async fn tiers_mismatch_cancel_and_members_only() {
     }
 }
 
-/// A dead mirror is skipped for the next source (failover).
+/// A mirror disappears mid-transfer: the peer resumes from what was already verified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dead_mirror_falls_over_to_the_peer() {
     let w = World::new();
     let m = w.node("mirror").await;
     let p = w.node("peer").await;
     let c = w.node("client").await;
+    let mut ms = m.settings();
+    ms.upload_limit_kbps = 1024;
+    m.set_settings(ms).await.unwrap();
     let mirror = w.open(&m, &[], |o| o.mirror = true).await;
     let peer = w.open(&p, &[&m], |_| {}).await;
     let client = w.open(&c, &[&m, &p], |_| {}).await;
     let md = w.dir("m");
     let pd = w.dir("p");
-    let f = put(&md, "x.bin", 500_000, 5);
-    put(&pd, "x.bin", 500_000, 5);
+    let f = put(&md, "x.bin", 4 * MIB, 5);
+    put(&pd, "x.bin", 4 * MIB, 5);
     mirror.provide_all(&md).await.unwrap();
     peer.provide_all(&pd).await.unwrap();
     wait_holders(&client, &f.0, 2).await;
-    // The mirror disappears without leaving: its announcement is still fresh.
-    mirror.close().await;
-    m.shutdown().await;
-    let (seen, cb) = sources();
-    client.fetch_blob(f.0, f.1, &w.dest("x.bin"), cb, &[]).await.unwrap();
-    assert!(matches!(seen.lock().unwrap().last(), Some(BlobSource::Peer(_))));
+
+    let m_id = m.endpoint_id();
+    let p_id = p.endpoint_id();
+    let cut = Arc::new(tokio::sync::Notify::new());
+    let fired = Arc::new(AtomicBool::new(false));
+    let (cut_tx, fired_tx) = (cut.clone(), fired.clone());
+    let killer = tokio::spawn(async move {
+        cut.notified().await;
+        mirror.close().await;
+        m.shutdown().await;
+    });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    let cb = move |pr: qbl_core::channel::BlobProgress| {
+        if matches!(pr.source, BlobSource::Mirror(_))
+            && pr.downloaded >= 512 * 1024
+            && pr.downloaded < 4 * MIB
+            && !fired_tx.swap(true, Ordering::SeqCst)
+        {
+            cut_tx.notify_one();
+        }
+        let mut v = s.lock().unwrap();
+        if v.last() != Some(&pr.source) {
+            v.push(pr.source);
+        }
+    };
+    let out = client.fetch_blob(f.0, f.1, &w.dest("x.bin"), cb, &[]).await.unwrap();
+    killer.await.unwrap();
+    assert!(fired.load(Ordering::SeqCst), "mirror was cut mid-transfer");
+    assert_eq!(Hash::new(std::fs::read(&out).unwrap()), f.0);
+    {
+        let v = seen.lock().unwrap();
+        assert!(v.contains(&BlobSource::Mirror(m_id)), "mirror tried first: {v:?}");
+        assert!(matches!(v.last(), Some(BlobSource::Peer(id)) if *id == p_id), "finished by peer: {v:?}");
+    }
+    let peer_sent = peer.debug_sent_bytes(f.0);
+    assert!(peer_sent > 0 && peer_sent < f.1, "peer resumed: sent {peer_sent} of {}", f.1);
     for n in [&c, &p] {
+        n.shutdown().await;
+    }
+}
+
+/// DiskFull before network, Io errors without temp files, concurrent deduplication,
+/// size mismatch against a P2P source, and a file modified on disk before re-scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disk_full_io_dedup_and_modified_source() {
+    let w = World::new();
+    let space = Arc::new(AtomicU64::new(1024));
+    let c = start_with(&dirs(w.tmp.path(), "client"), &w.lookup, |cfg| {
+        cfg.memory_rendezvous = Some(w.rv.clone());
+        cfg.free_space = Some(space.clone());
+    })
+    .await;
+    let client = w.open(&c, &[], |_| {}).await;
+    let body: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    let h = Hash::new(&body);
+    let srv = http(body.clone(), false).await;
+    let dest = w.dest("full.bin");
+    let err = client.fetch_blob(h, body.len() as u64, &dest, |_| {}, std::slice::from_ref(&srv.url)).await.unwrap_err();
+    assert!(matches!(err, ChannelError::DiskFull { .. }), "{err:?}");
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 0, "checked before network");
+    assert!(!dest.exists());
+
+    // Io errors.
+    space.store(u64::MAX / 4, Ordering::Relaxed);
+    let err = client.provide(&[], &w.tmp.path().join("no-such-dir")).await.unwrap_err();
+    assert!(matches!(err, ChannelError::Io(_)), "{err:?}");
+    let dir_dest = w.dest("is-a-dir");
+    std::fs::create_dir_all(&dir_dest).unwrap();
+    let err = client.fetch_blob(h, body.len() as u64, &dir_dest, |_| {}, std::slice::from_ref(&srv.url)).await.unwrap_err();
+    assert!(matches!(err, ChannelError::Io(_)), "{err:?}");
+    assert!(no_temp_files(dir_dest.parent().unwrap()));
+
+    // Concurrent calls for the same hash are coalesced: one HTTP request.
+    let dedup_body = vec![3u8; 64 * 1024];
+    let hd = Hash::new(&dedup_body);
+    let slow = http(dedup_body.clone(), true).await;
+    let dest_d = w.dest("dedup.bin");
+    let (c1, c2) = (client.clone(), client.clone());
+    let (d1, d2) = (dest_d.clone(), dest_d.clone());
+    let urls = std::slice::from_ref(&slow.url);
+    let (r1, r2) = tokio::join!(
+        c1.fetch_blob(hd, dedup_body.len() as u64, &d1, |_| {}, urls),
+        c2.fetch_blob(hd, dedup_body.len() as u64, &d2, |_| {}, urls),
+    );
+    assert!(r1.is_ok() && r2.is_ok(), "{r1:?} {r2:?}");
+    assert_eq!(slow.hits.load(Ordering::SeqCst), 1);
+
+    // P2P size mismatch and modified TryReference file before re-scan.
+    let m = w.node("mirror").await;
+    let mirror = w.open(&m, &[&c], |o| o.mirror = true).await;
+    let md = w.dir("mod");
+    let f = put(&md, "mod.bin", 64 * 1024, 22);
+    let orig = std::fs::read(md.join("mod.bin")).unwrap();
+    mirror.provide_all(&md).await.unwrap();
+    wait_holders(&client, &f.0, 1).await;
+
+    let wrong_size = w.dest("wrong-size.bin");
+    let err = client.fetch_blob(f.0, f.1 + 1, &wrong_size, |_| {}, &[]).await.unwrap_err();
+    assert!(matches!(err, ChannelError::HashMismatch), "{err:?}");
+    assert!(!wrong_size.exists());
+    assert!(no_temp_files(wrong_size.parent().unwrap()));
+
+    // Overwrite the file on disk (same size) before the 60 s re-scan; mirror aborts and
+    // the client falls over to the fallback URL.
+    std::fs::write(md.join("mod.bin"), vec![0xaa; 64 * 1024]).unwrap();
+    let good_srv = http(orig.clone(), false).await;
+    let (seen, cb) = sources();
+    let out = client.fetch_blob(f.0, f.1, &w.dest("mod.bin"), cb, std::slice::from_ref(&good_srv.url)).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), orig);
+    assert!(matches!(seen.lock().unwrap().last(), Some(BlobSource::Url(_))));
+
+    for n in [&m, &c] {
         n.shutdown().await;
     }
 }
@@ -294,6 +403,10 @@ async fn mirror_directory_rescan_and_cache() {
     wait_holders(&client, &f1b.0, 1).await;
     wait_until(TIMEOUT, || async { client.debug_announced(&f1.0).is_empty() }).await;
     assert!(!client.debug_fetch_from(f1.0, m.endpoint_id()).await);
+    // A deleted file is removed from the announcement and no longer served.
+    std::fs::remove_file(md.join("two.bin")).unwrap();
+    wait_until(TIMEOUT, || async { client.debug_announced(&f2.0).is_empty() }).await;
+    assert!(!client.debug_fetch_from(f2.0, m.endpoint_id()).await);
 
     // Restart: unchanged files are not hashed again.
     mirror.close().await;
@@ -303,6 +416,11 @@ async fn mirror_directory_rescan_and_cache() {
     let mirror = w.open(&m, &[], tweak).await;
     mirror.provide_all(&md).await.unwrap();
     assert_eq!(mirror.debug_imports(), 0, "hash cache by size and mtime");
+    // Unprovide stops announcing and serving.
+    wait_holders(&client, &f3.0, 1).await;
+    mirror.unprovide(&md).await;
+    wait_until(TIMEOUT, || async { client.debug_announced(&f3.0).is_empty() }).await;
+    assert!(!client.debug_fetch_from(f3.0, m.endpoint_id()).await);
     for n in [&c, &m] {
         n.shutdown().await;
     }
@@ -322,11 +440,11 @@ async fn client_provides_bloom_and_002_member() {
     legacy.debug_mute_announce();
     let bd = w.dir("b");
     let mut hashes = Vec::new();
-    for i in 0..300u64 {
+    for i in 0..1000u64 {
         hashes.push(put(&bd, &format!("{i}.bin"), 64, 1000 + i).0);
     }
     let r = cb_ch.provide(&hashes, &bd).await.unwrap();
-    assert_eq!(r.files, 300);
+    assert_eq!(r.files, 1000);
     wait_holders(&cc, &hashes[7], 1).await;
     let (seen, cbk) = sources();
     cc.fetch_blob(hashes[7], 64, &w.dest("7.bin"), cbk, &[]).await.unwrap();
@@ -354,7 +472,14 @@ async fn client_provides_bloom_and_002_member() {
     wait_until(TIMEOUT, || async { cc.online().contains(&old.endpoint_id()) }).await;
     assert!(!cc.debug_announcers().iter().any(|(id, _)| *id == old.endpoint_id()));
     assert!(cc.debug_announcers().iter().any(|(id, mirror)| *id == b.endpoint_id() && !mirror));
-    for n in [&old, &c, &b] {
+    // After B leaves, its announcement expires after PRESENCE_TTL.
+    cc.debug_set_presence_ttl(Duration::from_secs(2));
+    cb_ch.close().await;
+    b.shutdown().await;
+    wait_until(TIMEOUT, || async { cc.debug_announcers().is_empty() && cc.debug_announced(&hashes[7]).is_empty() }).await;
+    let err = cc.fetch_blob(hashes[7], 64, &w.dest("expired.bin"), |_| {}, &[]).await.unwrap_err();
+    assert!(matches!(err, ChannelError::NoSources), "{err:?}");
+    for n in [&old, &c] {
         n.shutdown().await;
     }
 }

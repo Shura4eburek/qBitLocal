@@ -1502,6 +1502,45 @@ mod tests {
         )
     }
 
+    /// Messages as a 002 node (38fda90) encodes them, before `seal` (research R10).
+    fn v002_messages() -> (RoomMsg, RoomMsg) {
+        let presence = RoomMsg::Presence { endpoint_id: [7; 32], nickname: "seed".into() };
+        let author = SecretKey::from_bytes(&[1; 32]);
+        let publisher = PublisherSecret::from_hex(&"02".repeat(32)).unwrap();
+        let topic = [3; 32];
+        let ev = Unsigned {
+            room: topic,
+            author: *author.public().as_bytes(),
+            lamport: 5,
+            wall_time: 1_700_000_000,
+            body: Body::Release { manifest: manifest(topic, &publisher) },
+        };
+        (presence, RoomMsg::Event(SignedEvent::create(&author, &ev)))
+    }
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v002").join(name)
+    }
+
+    /// The bytes of `Presence` and `Event(Release)` stay those of 002, in both directions.
+    /// `QBL_WRITE_FIXTURES=1` rewrites the files (only on the 002 layout).
+    #[test]
+    fn fixtures_v002_roundtrip() {
+        let (presence, event) = v002_messages();
+        for (name, msg) in [("presence.bin", presence), ("release_event.bin", event)] {
+            let bytes = postcard::to_stdvec(&msg).unwrap();
+            let path = fixture(name);
+            if std::env::var_os("QBL_WRITE_FIXTURES").is_some() {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+            }
+            let stored = std::fs::read(&path).expect("fixture of 002");
+            assert_eq!(bytes, stored, "{name}: encoding changed");
+            let decoded: RoomMsg = postcard::from_bytes(&stored).unwrap();
+            assert_eq!(postcard::to_stdvec(&decoded).unwrap(), stored, "{name}: roundtrip");
+        }
+    }
+
     #[test]
     fn channel_accepts_only_releases_of_the_publisher() {
         use crate::channel::manifest::PublisherSecret;

@@ -267,6 +267,19 @@ pub(crate) fn now_secs() -> u64 {
 }
 
 /// Turns an error of an iroh API into [`CoreError::Internal`].
+/// HTTP client with the compiled-in `webpki-roots` (no platform verifier: Android has no
+/// JVM in Termux, and the result is the same on every target).
+pub(crate) fn http_client_builder() -> std::result::Result<reqwest::ClientBuilder, String> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(reqwest::Client::builder().tls_backend_preconfigured(tls))
+}
+
 pub(crate) fn ierr(e: impl std::fmt::Display) -> CoreError {
     CoreError::Internal(e.to_string())
 }

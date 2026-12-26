@@ -56,15 +56,7 @@ impl Spot {
 /// for `rustls-platform-verifier`, the default of reqwest on Android.
 #[cfg(target_os = "android")]
 fn android_http_client() -> std::result::Result<reqwest::Client, String> {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
+    crate::http_client_builder()?
         .timeout(TIMEOUT)
         .build()
         .map_err(|e| e.to_string())

@@ -29,10 +29,10 @@ postcard = { version = "1.2.0", features = ["use-std"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 fs4 = "0.13"
 
-# Android (Termux): HTTPS of the pkarr rendezvous with compiled-in roots instead of
-# rustls-platform-verifier, which needs a JVM (specs/002-update-channel/research.md R10).
-[target.'cfg(target_os = "android")'.dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# HTTP with compiled-in roots on every target: fallback URLs of channel blobs
+# (specs/003-channel-docs-blobs research R6) and, on Android (Termux), the pkarr
+# rendezvous instead of rustls-platform-verifier, which needs a JVM (002 research R10).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 webpki-roots = "1"
 

@@ -55,9 +55,16 @@ $latest = [ordered]@{
         }
     }
 }
-$latestPath = Join-Path $nsis 'latest.json'
+# The bundle folder can be shared with other Tauri apps (one CARGO_TARGET_DIR): keep
+# this release in its own folder so latest.json never overwrites another app's.
+$out = Join-Path $target 'qbitlocal-release'
+New-Item -ItemType Directory -Force $out | Out-Null
+Copy-Item $setup, $sig $out -Force
+$setup = Join-Path $out $setupName
+$sig = "$setup.sig"
+$latestPath = Join-Path $out 'latest.json'
 $latest | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM $latestPath
-Write-Host "Built $setupName and latest.json in $nsis"
+Write-Host "Built $setupName and latest.json in $out"
 
 if ($DryRun) { Write-Host 'Dry run: nothing uploaded.'; return }
 git tag -a $tag -m "qBitLocal $version"

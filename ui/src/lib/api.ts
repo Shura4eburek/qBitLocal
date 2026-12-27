@@ -13,6 +13,16 @@ export type AppErrorCode =
   | 'RoomFull'
   | 'Cancelled'
   | 'RoomNotFound'
+  | 'FriendCodeInvalid'
+  | 'FriendCodeOwn'
+  | 'FriendCodeUsed'
+  | 'FriendCodeExpired'
+  | 'FriendCodeRevoked'
+  | 'FriendCodeInRoomField'
+  | 'RoomIdInFriendField'
+  | 'InviteInFriendField'
+  | 'FriendCodeInInviteField'
+  | 'FriendRemoved'
   | 'Io'
   | 'Network'
   | 'Internal';
@@ -130,6 +140,37 @@ export interface RoomEventDto {
   wall_time: number;
   mine: boolean;
   body: RoomEventBody;
+  dm: string | null;
+  delivered: boolean | null;
+}
+
+export interface FriendCodeDto {
+  token: string;
+  text: string;
+  created_at: number;
+  expires_at: number;
+}
+
+export interface FriendDto {
+  endpoint_id: string;
+  short_id: string;
+  nickname: string;
+  alias: string | null;
+  online: boolean;
+  unread_count: number;
+  removed_by_peer: boolean;
+  added_at: number;
+  dm_id: string;
+}
+
+export type FriendAddResult =
+  | { status: 'added'; friend: FriendDto }
+  | { status: 'pending'; creator: string; nickname: null };
+
+export interface FriendRedeemDto {
+  creator: string;
+  added_at: number;
+  last_error: string | null;
 }
 
 export interface RoomFileDto {
@@ -209,6 +250,15 @@ export interface RoomPresenceEvent {
   online: OnlinePeerDto[];
 }
 
+export interface RoomDeliveredEvent {
+  id: string;
+  event_ids: string[];
+}
+
+export interface FriendRemovedEvent {
+  endpoint_id: string;
+}
+
 export interface OpenInviteEvent {
   text: string;
 }
@@ -246,8 +296,79 @@ async function subscribeEvent<T>(
 }
 
 /* ==========================================================================
-   Typed Commands (snake_case command names, camelCase argument keys)
+   Typed Commands (snake_case command names)
    ========================================================================== */
+
+export function friendCodeCreate(): Promise<FriendCodeDto> {
+  return callCommand<FriendCodeDto>('friend_code_create');
+}
+
+export function friendCodeList(): Promise<FriendCodeDto[]> {
+  return callCommand<FriendCodeDto[]>('friend_code_list');
+}
+
+export function friendCodeRevoke(tokenOrArgs: string | { token: string }): Promise<void> {
+  const token = typeof tokenOrArgs === 'string' ? tokenOrArgs : tokenOrArgs.token;
+  return callCommand<void>('friend_code_revoke', { token });
+}
+
+export function friendAdd(codeOrArgs: string | { code: string }): Promise<FriendAddResult> {
+  const code = typeof codeOrArgs === 'string' ? codeOrArgs : codeOrArgs.code;
+  return callCommand<FriendAddResult>('friend_add', { code });
+}
+
+export function friendPending(): Promise<FriendRedeemDto[]> {
+  return callCommand<FriendRedeemDto[]>('friend_pending');
+}
+
+export function friendPendingCancel(creatorOrArgs: string | { creator: string }): Promise<void> {
+  const creator = typeof creatorOrArgs === 'string' ? creatorOrArgs : creatorOrArgs.creator;
+  return callCommand<void>('friend_pending_cancel', { creator });
+}
+
+export function friendList(): Promise<FriendDto[]> {
+  return callCommand<FriendDto[]>('friend_list');
+}
+
+export function friendRename(endpointId: string, alias: string | null): Promise<FriendDto>;
+export function friendRename(
+  args:
+    | { endpointId: string; alias: string | null }
+    | { endpoint_id: string; alias: string | null },
+): Promise<FriendDto>;
+export function friendRename(
+  endpointIdOrArgs:
+    | string
+    | { endpointId: string; alias: string | null }
+    | { endpoint_id: string; alias: string | null },
+  maybeAlias: string | null = null,
+): Promise<FriendDto> {
+  if (typeof endpointIdOrArgs === 'string') {
+    // Tauri 2 maps the Rust `endpoint_id` argument to the camelCase key.
+    return callCommand<FriendDto>('friend_rename', {
+      endpointId: endpointIdOrArgs,
+      alias: maybeAlias,
+    });
+  }
+  const endpoint_id =
+    'endpoint_id' in endpointIdOrArgs ? endpointIdOrArgs.endpoint_id : endpointIdOrArgs.endpointId;
+  return callCommand<FriendDto>('friend_rename', {
+    endpointId: endpoint_id,
+    alias: endpointIdOrArgs.alias,
+  });
+}
+
+export function friendRemove(
+  endpointIdOrArgs: string | { endpointId: string } | { endpoint_id: string },
+): Promise<void> {
+  const endpoint_id =
+    typeof endpointIdOrArgs === 'string'
+      ? endpointIdOrArgs
+      : 'endpoint_id' in endpointIdOrArgs
+        ? endpointIdOrArgs.endpoint_id
+        : endpointIdOrArgs.endpointId;
+  return callCommand<void>('friend_remove', { endpointId: endpoint_id });
+}
 
 export const api = {
   // Shares
@@ -380,6 +501,17 @@ export const api = {
     return callCommand<void>('room_mark_read', args);
   },
 
+  // Friends
+  friendCodeCreate,
+  friendCodeList,
+  friendCodeRevoke,
+  friendAdd,
+  friendPending,
+  friendPendingCancel,
+  friendList,
+  friendRename,
+  friendRemove,
+
   // Settings, Identity, Network
   settingsGet(): Promise<Settings> {
     return callCommand<Settings>('settings_get');
@@ -430,6 +562,28 @@ export const api = {
    Typed Event Listeners
    ========================================================================== */
 
+export function onRoomDelivered(
+  handler: (event: RoomDeliveredEvent) => void,
+): Promise<UnlistenFn> {
+  return subscribeEvent<RoomDeliveredEvent>('room://delivered', handler);
+}
+
+export function onFriendUpdate(handler: (friend: FriendDto) => void): Promise<UnlistenFn> {
+  return subscribeEvent<FriendDto>('friend://update', handler);
+}
+
+export function onFriendRemoved(
+  handler: (event: FriendRemovedEvent) => void,
+): Promise<UnlistenFn> {
+  return subscribeEvent<FriendRemovedEvent>('friend://removed', handler);
+}
+
+export function onFriendPending(
+  handler: (pending: FriendRedeemDto[]) => void,
+): Promise<UnlistenFn> {
+  return subscribeEvent<FriendRedeemDto[]>('friend://pending', handler);
+}
+
 export const events = {
   onTransferProgress(handler: (batch: TransferProgressItem[]) => void): Promise<UnlistenFn> {
     return subscribeEvent<TransferProgressItem[]>('transfer://progress', handler);
@@ -450,6 +604,14 @@ export const events = {
   onRoomPresence(handler: (event: RoomPresenceEvent) => void): Promise<UnlistenFn> {
     return subscribeEvent<RoomPresenceEvent>('room://presence', handler);
   },
+
+  onRoomDelivered,
+
+  onFriendUpdate,
+
+  onFriendRemoved,
+
+  onFriendPending,
 
   onOpenInvite(handler: (event: OpenInviteEvent) => void): Promise<UnlistenFn> {
     return subscribeEvent<OpenInviteEvent>('app://open-invite', handler);

@@ -4,6 +4,7 @@
   import Sidebar, { type AppRoute } from '$lib/Sidebar.svelte';
   import Transfers from './routes/Transfers.svelte';
   import Rooms from './routes/Rooms.svelte';
+  import Friends from './routes/Friends.svelte';
   import SettingsView from './routes/Settings.svelte';
   import Onboarding from './routes/Onboarding.svelte';
   import ShareDialog from './routes/ShareDialog.svelte';
@@ -12,6 +13,7 @@
   import { api, events, type UnlistenFn } from '$lib/api';
   import { initNetStore } from '$lib/stores/net';
   import { initRoomsStore } from '$lib/stores/rooms';
+  import { initFriendsStore } from '$lib/stores/friends';
   import {
     applyThemeToDocument,
     initIdentityStore,
@@ -74,6 +76,16 @@
       }
     });
 
+    void initFriendsStore()
+      .then((unlisten) => {
+        if (destroyed) {
+          unlisten();
+        } else {
+          cleanups.push(unlisten);
+        }
+      })
+      .catch(() => {});
+
     void events
       .onOpenInvite(({ text }) => {
         activeRoute = 'transfers';
@@ -112,6 +124,8 @@
       <Transfers onOpenShare={openShareDialog} onOpenInvite={openInviteDialog} />
     {:else if activeRoute === 'rooms'}
       <Rooms />
+    {:else if activeRoute === 'friends'}
+      <Friends />
     {:else if activeRoute === 'settings'}
       <SettingsView />
     {:else if activeRoute === 'showcase' && isDev}

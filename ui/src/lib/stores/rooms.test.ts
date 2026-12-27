@@ -14,6 +14,8 @@ import {
   loadOlderMessages,
   markRoomReadInList,
   mergeRoomEvents,
+  markDelivered,
+  isDmEvent,
   oldestEventCursor,
   openRoom,
   removeRoom,
@@ -49,9 +51,32 @@ function makeEvent(overrides: Partial<RoomEventDto> = {}): RoomEventDto {
     wall_time: 1_700_000_000,
     mine: false,
     body: { type: 'Chat', text: 'hello' },
+    dm: null,
+    delivered: null,
     ...overrides,
   };
 }
+
+describe('direct-chat events', () => {
+  it('do not touch the room list and are recognized by dm or id', () => {
+    const list = [
+      { id: 'room-1', id_text: 'qbl-x', name: 'R', member_limit: 20, unread_count: 0, online_count: 1 },
+    ];
+    const dm = makeEvent({ room: 'dm-abc', dm: 'abc' });
+    expect(isDmEvent(dm)).toBe(true);
+    expect(isDmEvent(makeEvent())).toBe(false);
+    expect(applyRoomEventToRoomList(list, dm, null)).toBe(list);
+  });
+
+  it('marks delivered once and keeps delivered on merge', () => {
+    const sent = makeEvent({ id: 'm1', room: 'dm-abc', dm: 'abc', mine: true, delivered: false });
+    const marked = markDelivered([sent], ['m1', 'other']);
+    expect(marked[0].delivered).toBe(true);
+    expect(markDelivered(marked, ['m1'])).toBe(marked);
+    expect(mergeRoomEvents([sent], [{ ...sent, delivered: true }])[0].delivered).toBe(true);
+    expect(mergeRoomEvents(marked, [sent])[0].delivered).toBe(true);
+  });
+});
 
 describe('rooms store pure reducers', () => {
   it('sorts events by lamport ascending, then id ascending', () => {

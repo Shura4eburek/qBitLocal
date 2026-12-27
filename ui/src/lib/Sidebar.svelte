@@ -6,14 +6,16 @@
     Radio,
     Settings,
     Share2,
+    UserRound,
     WifiOff,
   } from 'lucide-svelte';
   import { t } from '$lib/i18n';
   import { netStatus } from '$lib/stores/net';
+  import { totalUnreadFriends } from '$lib/stores/friends';
   import { totalUnreadRooms } from '$lib/stores/rooms';
   import { activeTransferCount } from '$lib/stores/transfers';
 
-  export type AppRoute = 'transfers' | 'rooms' | 'settings' | 'showcase';
+  export type AppRoute = 'transfers' | 'rooms' | 'friends' | 'settings' | 'showcase';
 
   export interface SidebarProps {
     activeRoute: AppRoute;
@@ -98,6 +100,21 @@
       <span class="nav-label">{t('nav.rooms')}</span>
       {#if $totalUnreadRooms > 0}
         <span class="nav-count tabular-nums">{$totalUnreadRooms}</span>
+      {/if}
+    </button>
+
+    <button
+      type="button"
+      class="nav-item {activeRoute === 'friends' ? 'is-active' : ''}"
+      aria-current={activeRoute === 'friends' ? 'page' : undefined}
+      onclick={() => (activeRoute = 'friends')}
+    >
+      <span class="nav-icon" aria-hidden="true">
+        <UserRound size={16} />
+      </span>
+      <span class="nav-label">{t('nav.friends')}</span>
+      {#if $totalUnreadFriends > 0}
+        <span class="nav-count tabular-nums">{$totalUnreadFriends}</span>
       {/if}
     </button>
 

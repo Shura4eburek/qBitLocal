@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use qbl_core::events::{ConnType, OnlinePeer, PeerInfo};
+use qbl_core::friend::{FriendAdd, FriendCodeInfo, FriendInfo, FriendRedeemInfo};
 use qbl_core::room::{RoomFile, RoomInfo};
 use serde_json::Value;
 use qbl_core::invite::InviteV1;
@@ -305,6 +306,57 @@ pub fn room_presence(state: State<'_, AppState>, id: String) -> CmdResult<Vec<On
 #[tauri::command]
 pub fn room_mark_read(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     Ok(state.node.room_mark_read(&id)?)
+}
+
+// --- Friends (specs/004-friends-direct-messages/contracts/ipc.md) ----------------------
+
+#[tauri::command]
+pub fn friend_code_create(state: State<'_, AppState>) -> CmdResult<FriendCodeInfo> {
+    Ok(state.node.friend_code_create()?)
+}
+
+#[tauri::command]
+pub fn friend_code_list(state: State<'_, AppState>) -> CmdResult<Vec<FriendCodeInfo>> {
+    Ok(state.node.friend_code_list()?)
+}
+
+#[tauri::command]
+pub fn friend_code_revoke(state: State<'_, AppState>, token: String) -> CmdResult<()> {
+    Ok(state.node.friend_code_revoke(&token)?)
+}
+
+#[tauri::command]
+pub async fn friend_add(state: State<'_, AppState>, code: String) -> CmdResult<FriendAdd> {
+    Ok(state.node.friend_add(&code).await?)
+}
+
+#[tauri::command]
+pub fn friend_pending(state: State<'_, AppState>) -> CmdResult<Vec<FriendRedeemInfo>> {
+    Ok(state.node.friend_pending()?)
+}
+
+#[tauri::command]
+pub fn friend_pending_cancel(state: State<'_, AppState>, creator: String) -> CmdResult<()> {
+    Ok(state.node.friend_pending_cancel(&creator)?)
+}
+
+#[tauri::command]
+pub fn friend_list(state: State<'_, AppState>) -> CmdResult<Vec<FriendInfo>> {
+    Ok(state.node.friend_list()?)
+}
+
+#[tauri::command]
+pub fn friend_rename(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    alias: Option<String>,
+) -> CmdResult<FriendInfo> {
+    Ok(state.node.friend_rename(&endpoint_id, alias.as_deref())?)
+}
+
+#[tauri::command]
+pub async fn friend_remove(state: State<'_, AppState>, endpoint_id: String) -> CmdResult<()> {
+    Ok(state.node.friend_remove(&endpoint_id).await?)
 }
 
 /// A newer release on GitHub (`latest.json` of the latest release, signed by the updater key).

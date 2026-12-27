@@ -2,6 +2,11 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AppError,
   DownloadDto,
+  FriendAddResult,
+  FriendCodeDto,
+  FriendDto,
+  FriendRedeemDto,
+  FriendRemovedEvent,
   IdentityDto,
   InvitePreviewDto,
   NetStatus,
@@ -254,6 +259,8 @@ function buildStudioRoom(): MockRoomRecord {
       wall_time: baseTime + offsetSec,
       mine,
       body,
+      dm: null,
+      delivered: null,
     };
     events.push(ev);
     return ev;
@@ -440,6 +447,8 @@ function buildGameNightRoom(): MockRoomRecord {
       wall_time: now - 18_000,
       mine: false,
       body: { type: 'Meta', name: 'Пятничные катки', member_limit: 10 },
+      dm: null,
+      delivered: null,
     },
     {
       id: makeEventId(roomId, 2),
@@ -450,6 +459,8 @@ function buildGameNightRoom(): MockRoomRecord {
       wall_time: now - 17_900,
       mine: false,
       body: { type: 'Join', nickname: PEER_IGOR.nickname },
+      dm: null,
+      delivered: null,
     },
     {
       id: makeEventId(roomId, 3),
@@ -460,6 +471,8 @@ function buildGameNightRoom(): MockRoomRecord {
       wall_time: now - 14_400,
       mine: true,
       body: { type: 'Join', nickname: me.nickname },
+      dm: null,
+      delivered: null,
     },
     {
       id: makeEventId(roomId, 4),
@@ -470,6 +483,8 @@ function buildGameNightRoom(): MockRoomRecord {
       wall_time: now - 9_200,
       mine: false,
       body: { type: 'Chat', text: 'Собрал обновлённый модпак на пятницу, без лишнего мусора.' },
+      dm: null,
+      delivered: null,
     },
     {
       id: makeEventId(roomId, 5),
@@ -486,6 +501,8 @@ function buildGameNightRoom(): MockRoomRecord {
         size: Math.round(612 * MiB),
         file_count: 1,
       },
+      dm: null,
+      delivered: null,
     },
     {
       id: makeEventId(roomId, 6),
@@ -496,6 +513,8 @@ function buildGameNightRoom(): MockRoomRecord {
       wall_time: now - 5_400,
       mine: true,
       body: { type: 'Chat', text: 'Отлично, вечером скачаю и проверим сервер в 20:00.' },
+      dm: null,
+      delivered: null,
     },
   ];
 
@@ -532,6 +551,362 @@ const mockRooms = new Map<string, MockRoomRecord>();
   const game = buildGameNightRoom();
   mockRooms.set(studio.id, studio);
   mockRooms.set(game.id, game);
+}
+
+function makeDmId(endpointId: string): string {
+  return `dm-${endpointId}`;
+}
+
+function buildMarinaDm(): { friend: FriendDto; dm: MockRoomRecord } {
+  const friendEndpointId = PEER_MARINA.endpoint_id;
+  const dmId = makeDmId(friendEndpointId);
+  const now = nowSec();
+  const me: OnlinePeerDto = {
+    endpoint_id: mockIdentity.endpoint_id,
+    nickname: mockIdentity.nickname,
+  };
+  const audioHash = 'b3-dm-scene02-dialogue-clean';
+
+  const events: RoomEventDto[] = [
+    {
+      id: makeEventId(dmId, 1),
+      room: dmId,
+      author: me.endpoint_id,
+      author_nickname: me.nickname,
+      lamport: 1,
+      wall_time: now - 7_200,
+      mine: true,
+      body: { type: 'Join', nickname: me.nickname },
+      dm: friendEndpointId,
+      delivered: true,
+    },
+    {
+      id: makeEventId(dmId, 2),
+      room: dmId,
+      author: PEER_MARINA.endpoint_id,
+      author_nickname: PEER_MARINA.nickname,
+      lamport: 2,
+      wall_time: now - 7_180,
+      mine: false,
+      body: { type: 'Join', nickname: PEER_MARINA.nickname },
+      dm: friendEndpointId,
+      delivered: null,
+    },
+    {
+      id: makeEventId(dmId, 3),
+      room: dmId,
+      author: PEER_MARINA.endpoint_id,
+      author_nickname: PEER_MARINA.nickname,
+      lamport: 3,
+      wall_time: now - 3_800,
+      mine: false,
+      body: {
+        type: 'Chat',
+        text: 'Привет! Проверила личку — работает напрямую без общей комнаты.',
+      },
+      dm: friendEndpointId,
+      delivered: null,
+    },
+    {
+      id: makeEventId(dmId, 4),
+      room: dmId,
+      author: me.endpoint_id,
+      author_nickname: me.nickname,
+      lamport: 4,
+      wall_time: now - 3_600,
+      mine: true,
+      body: { type: 'Chat', text: 'Отлично! Скинешь сюда черновой звук для второй сцены?' },
+      dm: friendEndpointId,
+      delivered: true,
+    },
+    {
+      id: makeEventId(dmId, 5),
+      room: dmId,
+      author: PEER_MARINA.endpoint_id,
+      author_nickname: PEER_MARINA.nickname,
+      lamport: 5,
+      wall_time: now - 3_400,
+      mine: false,
+      body: {
+        type: 'FileShared',
+        root_hash: audioHash,
+        name: 'Scene02_Dialogue_Clean.wav',
+        size: Math.round(128 * MiB),
+        file_count: 1,
+      },
+      dm: friendEndpointId,
+      delivered: null,
+    },
+    {
+      id: makeEventId(dmId, 6),
+      room: dmId,
+      author: me.endpoint_id,
+      author_nickname: me.nickname,
+      lamport: 6,
+      wall_time: now - 2_900,
+      mine: true,
+      body: { type: 'Chat', text: 'Забрал, сейчас подставлю на таймлайн.' },
+      dm: friendEndpointId,
+      delivered: true,
+    },
+    {
+      id: makeEventId(dmId, 7),
+      room: dmId,
+      author: PEER_MARINA.endpoint_id,
+      author_nickname: PEER_MARINA.nickname,
+      lamport: 7,
+      wall_time: now - 420,
+      mine: false,
+      body: { type: 'Chat', text: 'Ещё поправила уровень на 01:18, глянь как звучит.' },
+      dm: friendEndpointId,
+      delivered: null,
+    },
+    {
+      id: makeEventId(dmId, 8),
+      room: dmId,
+      author: PEER_MARINA.endpoint_id,
+      author_nickname: PEER_MARINA.nickname,
+      lamport: 8,
+      wall_time: now - 180,
+      mine: false,
+      body: { type: 'Chat', text: 'Если всё ок — соберу финальный мастер вечером.' },
+      dm: friendEndpointId,
+      delivered: null,
+    },
+  ];
+
+  const files: RoomFileDto[] = [
+    {
+      root_hash: audioHash,
+      name: 'Scene02_Dialogue_Clean.wav',
+      size: Math.round(128 * MiB),
+      file_count: 1,
+      author: PEER_MARINA.endpoint_id,
+      author_nickname: PEER_MARINA.nickname,
+      wall_time: now - 3_400,
+      mine: false,
+      download_id: null,
+    },
+  ];
+
+  const friend: FriendDto = {
+    endpoint_id: friendEndpointId,
+    short_id: friendEndpointId.slice(0, 6),
+    nickname: PEER_MARINA.nickname,
+    alias: null,
+    online: true,
+    unread_count: 2,
+    removed_by_peer: false,
+    added_at: now - 5 * 86_400,
+    dm_id: dmId,
+  };
+
+  const dm: MockRoomRecord = {
+    id: dmId,
+    id_text: '',
+    name: PEER_MARINA.nickname,
+    member_limit: 2,
+    unread_count: 2,
+    online: [me, PEER_MARINA],
+    events,
+    files,
+    nextLamport: 9,
+  };
+
+  return { friend, dm };
+}
+
+function buildIgorDm(): { friend: FriendDto; dm: MockRoomRecord } {
+  const friendEndpointId = PEER_IGOR.endpoint_id;
+  const dmId = makeDmId(friendEndpointId);
+  const now = nowSec();
+  const me: OnlinePeerDto = {
+    endpoint_id: mockIdentity.endpoint_id,
+    nickname: mockIdentity.nickname,
+  };
+  const cfgHash = 'b3-dm-server-config-s5';
+
+  const events: RoomEventDto[] = [
+    {
+      id: makeEventId(dmId, 1),
+      room: dmId,
+      author: PEER_IGOR.endpoint_id,
+      author_nickname: PEER_IGOR.nickname,
+      lamport: 1,
+      wall_time: now - 86_400,
+      mine: false,
+      body: { type: 'Join', nickname: PEER_IGOR.nickname },
+      dm: friendEndpointId,
+      delivered: null,
+    },
+    {
+      id: makeEventId(dmId, 2),
+      room: dmId,
+      author: me.endpoint_id,
+      author_nickname: me.nickname,
+      lamport: 2,
+      wall_time: now - 86_380,
+      mine: true,
+      body: { type: 'Join', nickname: me.nickname },
+      dm: friendEndpointId,
+      delivered: true,
+    },
+    {
+      id: makeEventId(dmId, 3),
+      room: dmId,
+      author: PEER_IGOR.endpoint_id,
+      author_nickname: PEER_IGOR.nickname,
+      lamport: 3,
+      wall_time: now - 42_000,
+      mine: false,
+      body: { type: 'Chat', text: 'Скинул конфиг сервера, вечером подниму хост.' },
+      dm: friendEndpointId,
+      delivered: null,
+    },
+    {
+      id: makeEventId(dmId, 4),
+      room: dmId,
+      author: PEER_IGOR.endpoint_id,
+      author_nickname: PEER_IGOR.nickname,
+      lamport: 4,
+      wall_time: now - 41_940,
+      mine: false,
+      body: {
+        type: 'FileShared',
+        root_hash: cfgHash,
+        name: 'Server_Config_Season5.zip',
+        size: Math.round(18 * MiB),
+        file_count: 4,
+      },
+      dm: friendEndpointId,
+      delivered: null,
+    },
+    {
+      id: makeEventId(dmId, 5),
+      room: dmId,
+      author: me.endpoint_id,
+      author_nickname: me.nickname,
+      lamport: 5,
+      wall_time: now - 40_800,
+      mine: true,
+      body: { type: 'Chat', text: 'Супер, конфиг получил!' },
+      dm: friendEndpointId,
+      delivered: true,
+    },
+    {
+      id: makeEventId(dmId, 6),
+      room: dmId,
+      author: me.endpoint_id,
+      author_nickname: me.nickname,
+      lamport: 6,
+      wall_time: now - 900,
+      mine: true,
+      body: { type: 'Chat', text: 'Напиши, как будешь в сети — проверим коннект.' },
+      dm: friendEndpointId,
+      delivered: false,
+    },
+  ];
+
+  const files: RoomFileDto[] = [
+    {
+      root_hash: cfgHash,
+      name: 'Server_Config_Season5.zip',
+      size: Math.round(18 * MiB),
+      file_count: 4,
+      author: PEER_IGOR.endpoint_id,
+      author_nickname: PEER_IGOR.nickname,
+      wall_time: now - 41_940,
+      mine: false,
+      download_id: null,
+    },
+  ];
+
+  const friend: FriendDto = {
+    endpoint_id: friendEndpointId,
+    short_id: friendEndpointId.slice(0, 6),
+    nickname: PEER_IGOR.nickname,
+    alias: null,
+    online: false,
+    unread_count: 0,
+    removed_by_peer: false,
+    added_at: now - 2 * 86_400,
+    dm_id: dmId,
+  };
+
+  const dm: MockRoomRecord = {
+    id: dmId,
+    id_text: '',
+    name: PEER_IGOR.nickname,
+    member_limit: 2,
+    unread_count: 0,
+    online: [me],
+    events,
+    files,
+    nextLamport: 7,
+  };
+
+  return { friend, dm };
+}
+
+const mockFriends = new Map<string, FriendDto>();
+const mockDmRooms = new Map<string, MockRoomRecord>();
+{
+  const marina = buildMarinaDm();
+  const igor = buildIgorDm();
+  mockFriends.set(marina.friend.endpoint_id, marina.friend);
+  mockDmRooms.set(marina.dm.id, marina.dm);
+  mockFriends.set(igor.friend.endpoint_id, igor.friend);
+  mockDmRooms.set(igor.dm.id, igor.dm);
+}
+
+const mockFriendCodes = new Map<string, FriendCodeDto>([
+  [
+    'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    {
+      token: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+      text: 'qblf1mfxgg3dfmvzgs43fmr2xi3dfoj2g64tdmvsgg3dfmvzgs43fmr2xi3df',
+      created_at: nowSec() - 3_600,
+      expires_at: nowSec() + 7 * 86_400 - 3_600,
+    },
+  ],
+]);
+
+const mockFriendPending = new Map<string, FriendRedeemDto>([
+  [
+    '9e1b5d7f3a8c2e6b0d4f9a1c5e8b3d7f2a6c0e4b8d1f5a9c3e7b2d6f0a4c',
+    {
+      creator: '9e1b5d7f3a8c2e6b0d4f9a1c5e8b3d7f2a6c0e4b8d1f5a9c3e7b2d6f0a4c',
+      added_at: nowSec() - 900,
+      last_error: null,
+    },
+  ],
+]);
+
+const redeemedMockCodePeers = new Map<string, OnlinePeerDto>();
+
+function generateMockHex(len: number): string {
+  const hex = '0123456789abcdef';
+  return Array.from({ length: len }, () => hex[Math.floor(Math.random() * hex.length)]).join('');
+}
+
+function generateMockBase32(len: number): string {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+  return Array.from({ length: len }, () =>
+    alphabet[Math.floor(Math.random() * alphabet.length)],
+  ).join('');
+}
+
+function findRoomOrDm(id: string): { record: MockRoomRecord; friend: FriendDto | null } | null {
+  if (id.startsWith('dm-')) {
+    const endpointId = id.slice(3);
+    const friend = mockFriends.get(endpointId);
+    const dm = mockDmRooms.get(id);
+    if (!friend || !dm) return null;
+    return { record: dm, friend };
+  }
+  const room = mockRooms.get(id);
+  if (!room) return null;
+  return { record: room, friend: null };
 }
 
 function toRoomDto(r: MockRoomRecord): RoomDto {
@@ -1227,6 +1602,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         wall_time: now,
         mine: true,
         body: { type: 'Meta', name, member_limit: memberLimit },
+        dm: null,
+        delivered: null,
       };
       const joinEv: RoomEventDto = {
         id: makeEventId(id, 2),
@@ -1237,6 +1614,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         wall_time: now,
         mine: true,
         body: { type: 'Join', nickname: me.nickname },
+        dm: null,
+        delivered: null,
       };
       const record: MockRoomRecord = {
         id,
@@ -1258,6 +1637,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       const normalized = normalizeRoomIdText(rawIdText);
       if (!normalized) {
         throw makeError('RoomNotFound', 'Room ID is empty');
+      }
+      if (normalized.startsWith('qblf1')) {
+        throw makeError('FriendCodeInRoomField', 'A friend code was entered as a room ID');
       }
       if (normalized === 'qbl-full') {
         throw makeError('RoomFull', 'Room has reached its member limit');
@@ -1295,6 +1677,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
               wall_time: now - 600,
               mine: false,
               body: { type: 'Meta', name: 'Демо-комната друзей', member_limit: 20 },
+              dm: null,
+              delivered: null,
             },
             {
               id: makeEventId(id, 2),
@@ -1305,6 +1689,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
               wall_time: now - 300,
               mine: false,
               body: { type: 'Chat', text: 'Добро пожаловать! Закидывайте файлы прямо сюда.' },
+              dm: null,
+              delivered: null,
             },
             {
               id: makeEventId(id, 3),
@@ -1315,6 +1701,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
               wall_time: now,
               mine: true,
               body: { type: 'Join', nickname: me.nickname },
+              dm: null,
+              delivered: null,
             },
           ],
           files: [],
@@ -1329,6 +1717,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
 
     case 'room_leave': {
       const id = String(args.id ?? '');
+      if (id.startsWith('dm-')) {
+        throw makeError('Internal', 'use friend_remove');
+      }
       if (!mockRooms.has(id)) {
         throw makeError('RoomNotFound', 'Room not found');
       }
@@ -1338,10 +1729,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
 
     case 'room_messages': {
       const id = String(args.id ?? '');
-      const room = mockRooms.get(id);
-      if (!room) {
+      const target = findRoomOrDm(id);
+      if (!target) {
         throw makeError('RoomNotFound', 'Room not found');
       }
+      const { record: room } = target;
       const limit = Math.max(1, Math.min(200, Number(args.limit ?? 30)));
       const before = typeof args.before === 'string' && args.before ? args.before : undefined;
 
@@ -1356,9 +1748,13 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
 
     case 'room_send': {
       const id = String(args.id ?? '');
-      const room = mockRooms.get(id);
-      if (!room) {
+      const target = findRoomOrDm(id);
+      if (!target) {
         throw makeError('RoomNotFound', 'Room not found');
+      }
+      const { record: room, friend } = target;
+      if (friend?.removed_by_peer) {
+        throw makeError('FriendRemoved', 'The user removed you from friends');
       }
       const text = String(args.text ?? '');
       if (text.trim().length === 0 || text.length > 4000) {
@@ -1374,6 +1770,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         wall_time: nowSec(),
         mine: true,
         body: { type: 'Chat', text },
+        dm: friend ? friend.endpoint_id : null,
+        delivered: friend ? friend.online : null,
       };
       room.events.push(ev);
       emit<RoomEventDto>('room://event', { ...ev });
@@ -1382,9 +1780,13 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
 
     case 'room_share_file': {
       const id = String(args.id ?? '');
-      const room = mockRooms.get(id);
-      if (!room) {
+      const target = findRoomOrDm(id);
+      if (!target) {
         throw makeError('RoomNotFound', 'Room not found');
+      }
+      const { record: room, friend } = target;
+      if (friend?.removed_by_peer) {
+        throw makeError('FriendRemoved', 'The user removed you from friends');
       }
       const path = String(args.path ?? '');
       if (!path) {
@@ -1412,6 +1814,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
           size,
           file_count: fileCount,
         },
+        dm: friend ? friend.endpoint_id : null,
+        delivered: friend ? friend.online : null,
       };
       room.events.push(ev);
       room.files.unshift({
@@ -1431,10 +1835,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
 
     case 'room_download_file': {
       const id = String(args.id ?? '');
-      const room = mockRooms.get(id);
-      if (!room) {
+      const target = findRoomOrDm(id);
+      if (!target) {
         throw makeError('RoomNotFound', 'Room not found');
       }
+      const { record: room, friend } = target;
       const rootHash = String(args.rootHash ?? args.root_hash ?? '');
       const file = room.files.find((f) => f.root_hash === rootHash);
       if (!file) {
@@ -1447,18 +1852,19 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         }
       }
       const dlId = `dl-room-${++idSeq}`;
+      const peerOffline = friend !== null && !friend.online;
       const record: MockDownloadRecord = {
         id: dlId,
         name: file.name,
         totalBytes: Math.max(file.size, 1024),
         downloadedBytes: 0,
         targetDir: String(args.targetDir ?? args.target_dir ?? mockSettings.download_dir),
-        state: 'Connecting',
-        connType: 'Direct',
+        state: peerOffline ? 'WaitingForPeers' : 'Connecting',
+        connType: peerOffline ? 'None' : 'Direct',
         createdAt: nowMs(),
         downRate: 0,
         upRate: 0,
-        peers: 1,
+        peers: peerOffline ? 0 : 1,
       };
       downloads.set(dlId, record);
       file.download_id = dlId;
@@ -1467,9 +1873,13 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
 
     case 'room_remove_file': {
       const id = String(args.id ?? '');
-      const room = mockRooms.get(id);
-      if (!room) {
+      const target = findRoomOrDm(id);
+      if (!target) {
         throw makeError('RoomNotFound', 'Room not found');
+      }
+      const { record: room, friend } = target;
+      if (friend?.removed_by_peer) {
+        throw makeError('FriendRemoved', 'The user removed you from friends');
       }
       const rootHash = String(args.rootHash ?? args.root_hash ?? '');
       const idx = room.files.findIndex((f) => f.root_hash === rootHash);
@@ -1490,6 +1900,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         wall_time: nowSec(),
         mine: true,
         body: { type: 'FileRemoved', root_hash: rootHash },
+        dm: friend ? friend.endpoint_id : null,
+        delivered: friend ? friend.online : null,
       };
       room.events.push(ev);
       emit<RoomEventDto>('room://event', { ...ev });
@@ -1498,30 +1910,226 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
 
     case 'room_files': {
       const id = String(args.id ?? '');
-      const room = mockRooms.get(id);
-      if (!room) {
+      const target = findRoomOrDm(id);
+      if (!target) {
         throw makeError('RoomNotFound', 'Room not found');
       }
-      return [...room.files]
+      return [...target.record.files]
         .sort((a, b) => b.wall_time - a.wall_time)
         .map((f) => ({ ...f })) as T;
     }
 
     case 'room_presence': {
       const id = String(args.id ?? '');
-      const room = mockRooms.get(id);
-      if (!room) {
+      const target = findRoomOrDm(id);
+      if (!target) {
         throw makeError('RoomNotFound', 'Room not found');
       }
-      return room.online.map((p) => ({ ...p })) as T;
+      if (target.friend) {
+        const me: OnlinePeerDto = {
+          endpoint_id: mockIdentity.endpoint_id,
+          nickname: mockIdentity.nickname,
+        };
+        if (!target.friend.online) {
+          return [me] as T;
+        }
+        return [
+          me,
+          { endpoint_id: target.friend.endpoint_id, nickname: target.friend.nickname },
+        ] as T;
+      }
+      return target.record.online.map((p) => ({ ...p })) as T;
     }
 
     case 'room_mark_read': {
       const id = String(args.id ?? '');
+      if (id.startsWith('dm-')) {
+        const friend = mockFriends.get(id.slice(3));
+        const dm = mockDmRooms.get(id);
+        if (dm) {
+          dm.unread_count = 0;
+        }
+        if (friend && friend.unread_count > 0) {
+          friend.unread_count = 0;
+          emit<FriendDto>('friend://update', { ...friend });
+        }
+        return undefined as T;
+      }
       const room = mockRooms.get(id);
       if (room) {
         room.unread_count = 0;
       }
+      return undefined as T;
+    }
+
+    case 'friend_code_create': {
+      const token = generateMockHex(32);
+      const createdAt = nowSec();
+      const code: FriendCodeDto = {
+        token,
+        text: `qblf1${generateMockBase32(58)}`,
+        created_at: createdAt,
+        expires_at: createdAt + 7 * 86_400,
+      };
+      mockFriendCodes.set(token, code);
+      return { ...code } as T;
+    }
+
+    case 'friend_code_list':
+      return Array.from(mockFriendCodes.values()).map((c) => ({ ...c })) as T;
+
+    case 'friend_code_revoke': {
+      const token = String(args.token ?? '');
+      mockFriendCodes.delete(token);
+      return undefined as T;
+    }
+
+    case 'friend_add': {
+      const rawCode = String(args.code ?? '').trim();
+      const lower = rawCode.toLowerCase();
+      const compact = lower.replace(/\s+/g, '');
+
+      if (!compact) {
+        throw makeError('FriendCodeInvalid', 'Invalid friend code');
+      }
+      if (compact.startsWith('qbl-')) {
+        throw makeError('RoomIdInFriendField', 'A room ID was entered as a friend code');
+      }
+      if (compact.startsWith('qbl1') || lower.startsWith('qbl://')) {
+        throw makeError('InviteInFriendField', 'An invite was entered as a friend code');
+      }
+      if (!compact.startsWith('qblf1')) {
+        throw makeError('FriendCodeInvalid', 'Invalid friend code');
+      }
+
+      let peer = redeemedMockCodePeers.get(compact);
+      if (!peer) {
+        if (!mockFriends.has(PEER_ELENA.endpoint_id)) {
+          peer = PEER_ELENA;
+        } else if (!mockFriends.has(PEER_DMITRY.endpoint_id)) {
+          peer = PEER_DMITRY;
+        } else {
+          peer = {
+            endpoint_id: generateMockHex(64),
+            nickname: `Friend ${++idSeq}`,
+          };
+        }
+        redeemedMockCodePeers.set(compact, peer);
+      }
+
+      const now = nowSec();
+      const dmId = makeDmId(peer.endpoint_id);
+      const existingFriend = mockFriends.get(peer.endpoint_id);
+      const friend: FriendDto = existingFriend
+        ? {
+            ...existingFriend,
+            nickname: peer.nickname,
+            removed_by_peer: false,
+            online: true,
+          }
+        : {
+            endpoint_id: peer.endpoint_id,
+            short_id: peer.endpoint_id.slice(0, 6),
+            nickname: peer.nickname,
+            alias: null,
+            online: true,
+            unread_count: 0,
+            removed_by_peer: false,
+            added_at: now,
+            dm_id: dmId,
+          };
+
+      mockFriends.set(friend.endpoint_id, friend);
+
+      if (!mockDmRooms.has(dmId)) {
+        const me: OnlinePeerDto = {
+          endpoint_id: mockIdentity.endpoint_id,
+          nickname: mockIdentity.nickname,
+        };
+        mockDmRooms.set(dmId, {
+          id: dmId,
+          id_text: '',
+          name: friend.nickname,
+          member_limit: 2,
+          unread_count: 0,
+          online: [me, peer],
+          events: [
+            {
+              id: makeEventId(dmId, 1),
+              room: dmId,
+              author: peer.endpoint_id,
+              author_nickname: peer.nickname,
+              lamport: 1,
+              wall_time: now - 5,
+              mine: false,
+              body: { type: 'Join', nickname: peer.nickname },
+              dm: friend.endpoint_id,
+              delivered: null,
+            },
+            {
+              id: makeEventId(dmId, 2),
+              room: dmId,
+              author: me.endpoint_id,
+              author_nickname: me.nickname,
+              lamport: 2,
+              wall_time: now,
+              mine: true,
+              body: { type: 'Join', nickname: me.nickname },
+              dm: friend.endpoint_id,
+              delivered: true,
+            },
+          ],
+          files: [],
+          nextLamport: 3,
+        });
+      }
+
+      emit<FriendDto>('friend://update', { ...friend });
+      const result: FriendAddResult = { status: 'added', friend: { ...friend } };
+      return result as T;
+    }
+
+    case 'friend_pending':
+      return Array.from(mockFriendPending.values()).map((p) => ({ ...p })) as T;
+
+    case 'friend_pending_cancel': {
+      const creator = String(args.creator ?? '');
+      mockFriendPending.delete(creator);
+      emit<FriendRedeemDto[]>(
+        'friend://pending',
+        Array.from(mockFriendPending.values()).map((p) => ({ ...p })),
+      );
+      return undefined as T;
+    }
+
+    case 'friend_list':
+      return Array.from(mockFriends.values()).map((f) => ({ ...f })) as T;
+
+    case 'friend_rename': {
+      const endpointId = String(args.endpoint_id ?? args.endpointId ?? '');
+      const friend = mockFriends.get(endpointId);
+      if (!friend) {
+        throw makeError('NotFound', 'Friend not found');
+      }
+      const rawAlias = args.alias;
+      const trimmed = typeof rawAlias === 'string' ? rawAlias.trim() : '';
+      if (Array.from(trimmed).length > 64) {
+        throw makeError('Internal', 'Alias must be at most 64 characters');
+      }
+      friend.alias = trimmed.length > 0 ? trimmed : null;
+      emit<FriendDto>('friend://update', { ...friend });
+      return { ...friend } as T;
+    }
+
+    case 'friend_remove': {
+      const endpointId = String(args.endpoint_id ?? args.endpointId ?? '');
+      const friend = mockFriends.get(endpointId);
+      if (!friend) {
+        throw makeError('NotFound', 'Friend not found');
+      }
+      mockFriends.delete(endpointId);
+      mockDmRooms.delete(friend.dm_id);
+      emit<FriendRemovedEvent>('friend://removed', { endpoint_id: endpointId });
       return undefined as T;
     }
 

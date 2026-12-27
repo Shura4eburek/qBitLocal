@@ -64,6 +64,9 @@ impl InviteV1 {
         if let Some(rest) = strip_prefix_ci(s, DEEP_LINK_PREFIX) {
             s = rest;
         }
+        if strip_prefix_ci(s, "qblf1").is_some() {
+            return Err(CoreError::FriendCodeInInviteField);
+        }
         let rest = strip_prefix_ci(s, TEXT_PREFIX)
             .ok_or_else(|| invalid("unknown prefix, expected \"qbl1\""))?;
         match rest.chars().next() {
@@ -198,6 +201,13 @@ mod tests {
         let text = inv.encode();
         assert_eq!(InviteV1::decode(&text.to_uppercase()).unwrap(), inv);
         assert_eq!(InviteV1::decode(&format!("  \t{text}\n ")).unwrap(), inv);
+    }
+
+    #[test]
+    fn decode_points_friend_codes_to_the_friends_field() {
+        for text in ["qblf1abcdef", " QBLF1abc ", "qbl://invite/qblf1abc"] {
+            assert!(matches!(InviteV1::decode(text), Err(CoreError::FriendCodeInInviteField)), "{text}");
+        }
     }
 
     #[test]

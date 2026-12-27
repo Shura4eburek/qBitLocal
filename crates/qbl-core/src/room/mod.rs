@@ -33,7 +33,7 @@ use crate::channel::manifest::PublisherSecret;
 use crate::rendezvous::Rendezvous;
 use self::sync::{PullError, SyncBackend};
 use crate::events::{CoreEvent, EventBus, OnlinePeer};
-use crate::store::{EventKey, RoomRecord, Store};
+use crate::store::{DmRecord, EventKey, RoomRecord, Store};
 use crate::{CoreError, Result, now_secs};
 
 const PRESENCE_EVERY: Duration = Duration::from_secs(60);
@@ -49,6 +49,16 @@ const JOIN_RESOLVE_RETRIES: u32 = 2;
 const JOIN_RESOLVE_PAUSE: Duration = Duration::from_secs(2);
 /// A channel without online peers looks them up again this often.
 const CHANNEL_RESOLVE_EVERY: Duration = Duration::from_secs(30);
+/// Direct chat: unacknowledged events are nudged this often while the friend is online.
+const DM_NUDGE_EVERY: Duration = Duration::from_secs(10);
+/// Direct chat: the friend is looked up again this often while offline (research R5).
+const DM_REJOIN_EVERY: Duration = Duration::from_secs(30);
+/// Direct chat: a probe pull (detects "removed you") this often while the friend is offline.
+const DM_PROBE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Prefix of the public id of a direct chat: `dm-<friend endpoint id>` (research R9).
+pub const DM_PREFIX: &str = "dm-";
+/// Tolerated clock difference between the friends when telling old history from new.
+const DM_CLOCK_SKEW: u64 = 10 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum RoomMsg {
@@ -57,7 +67,21 @@ enum RoomMsg {
     /// Channel only (specs/003-channel-docs-blobs research R3). Last: a 002 node cannot
     /// decode it and skips the message; `Presence` stays byte-identical.
     Announce(AnnounceV1),
+    /// Direct chat only (specs/004-friends-direct-messages research R4). Last: a 003 node
+    /// cannot decode it and skips the message.
+    Dm(DmMsg),
 }
+
+/// Delivery messages of a direct chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum DmMsg {
+    /// "Pull from me": I have events you may not have.
+    Nudge,
+    /// Events of the sender I have: `ids` (≤ [`MAX_ACK_IDS`]) and everything ≤ `through`.
+    Ack { ids: Vec<[u8; 32]>, through: Option<EventKey> },
+}
+
+pub(crate) const MAX_ACK_IDS: usize = 64;
 
 /// What a channel room hands to `channel::Channel`.
 #[derive(Debug, Clone)]
@@ -100,6 +124,34 @@ struct Live {
     channel: Option<ChannelLive>,
     /// How long presence and announcements stay valid (overridden by tests).
     presence_ttl: Duration,
+    /// Direct chat: only the two of us take part.
+    dm: Option<DmLive>,
+}
+
+/// Direct-chat part of a [`Live`] (specs/004-friends-direct-messages).
+#[derive(Debug, Clone)]
+pub(crate) struct DmLive {
+    pub friend: EndpointId,
+    pub me: EndpointId,
+    /// Watermark of the last complete pull from the friend (research R3).
+    pub synced: Option<EventKey>,
+    /// The catch-up of this session is done: live events may be acked one by one.
+    pub acked_live: bool,
+    /// The friend removed us (research R7): sending is refused.
+    pub removed: bool,
+    /// The log has an event of the friend: they had this chat. Only then an `Unknown`
+    /// answer of their node means "removed" (not "has not opened it yet").
+    pub friend_seen: bool,
+    /// Last `Nudge` sent / last reconnect attempt / last probe pull.
+    pub last_nudge: Option<Instant>,
+    pub last_rejoin: Option<Instant>,
+    pub last_probe: Option<Instant>,
+}
+
+impl DmLive {
+    pub(crate) fn new(me: EndpointId, friend: EndpointId, synced: Option<EventKey>) -> Self {
+        Self { friend, me, synced, acked_live: false, removed: false, friend_seen: false, last_nudge: None, last_rejoin: None, last_probe: None }
+    }
 }
 
 /// Channel part of a [`Live`] (specs/002-update-channel, research R1).
@@ -159,6 +211,7 @@ impl Live {
             last_publish: None,
             channel: None,
             presence_ttl: PRESENCE_TTL,
+            dm: None,
         }
     }
 
@@ -178,6 +231,9 @@ impl Live {
         if self.channel.is_some() {
             return None;
         }
+        if let Some(dm) = &self.dm {
+            return dm.synced;
+        }
         (self.lamport > CATCH_UP_WINDOW).then(|| EventKey {
             lamport: self.lamport - CATCH_UP_WINDOW,
             id: [0; 32],
@@ -185,6 +241,18 @@ impl Live {
     }
 
     /// Room rules that need the state; `true` = the event is accepted.
+    /// May `client` pull this room's log over `qbl/room-sync/1`? A direct chat
+    /// serves only the friend; a room serves known members while it has room.
+    fn admits_client(&self, client: &EndpointId) -> bool {
+        if let Some(dm) = &self.dm {
+            return *client == dm.friend;
+        }
+        let online = self.online();
+        let known = online.contains(client) || self.nicknames.contains_key(client);
+        // Online members plus us.
+        known || online.len() + 1 < self.member_limit as usize
+    }
+
     fn admits(&self, ev: &RoomEvent) -> bool {
         let Ok(author) = EndpointId::from_bytes(&ev.ev.author) else {
             return false;
@@ -224,6 +292,18 @@ impl Live {
                 _ => false,
             };
         }
+        if let Some(dm) = &self.dm {
+            if author != dm.me && author != dm.friend {
+                return false;
+            }
+            return match &ev.ev.body {
+                Body::Chat { .. } | Body::Join { .. } | Body::FileShared { .. } => true,
+                Body::FileRemoved { root_hash } => {
+                    self.files.get(root_hash).is_none_or(|f| f.author == author)
+                }
+                Body::Meta { .. } | Body::Leave | Body::Release { .. } | Body::Document { .. } => false,
+            };
+        }
         match &ev.ev.body {
             // Channel bodies are never part of a room.
             Body::Release { .. } | Body::Document { .. } => false,
@@ -241,6 +321,11 @@ impl Live {
             return;
         };
         self.lamport = self.lamport.max(ev.ev.lamport);
+        if let Some(dm) = self.dm.as_mut()
+            && author == dm.friend
+        {
+            dm.friend_seen = true;
+        }
         match (self.channel.as_mut(), &ev.ev.body) {
             (Some(ch), Body::Release { manifest }) => {
                 ch.seen.insert(manifest.id());
@@ -326,6 +411,10 @@ pub(crate) struct Shared {
     rooms: Mutex<HashMap<[u8; 16], Live>>,
     nickname: Mutex<String>,
     rendezvous: Option<Arc<Rendezvous>>,
+    /// Test hook of [`Rooms::debug_drop_acks`].
+    drop_acks: Mutex<Option<([u8; 16], u32)>>,
+    /// Saved rooms and chats are loaded: until then "unknown room" may be a lie.
+    restored: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -333,7 +422,7 @@ impl Shared {
         self.rooms.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn nickname(&self) -> String {
+    pub(crate) fn nickname(&self) -> String {
         self.nickname
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -342,6 +431,10 @@ impl Shared {
 }
 
 impl SyncBackend for Shared {
+    fn restored(&self) -> bool {
+        self.restored.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn room_by_topic(&self, topic: &[u8; 32]) -> Option<RoomSecret> {
         self.lock().values().find(|l| &l.topic == topic).map(|l| l.secret)
     }
@@ -351,10 +444,7 @@ impl SyncBackend for Shared {
         let Some(live) = rooms.get(&room.0) else {
             return false;
         };
-        let online = live.online();
-        let known = online.contains(client) || live.nicknames.contains_key(client);
-        // Online members plus us.
-        known || online.len() + 1 < live.member_limit as usize
+        live.admits_client(client)
     }
 
     fn events_after(
@@ -467,6 +557,8 @@ impl Rooms {
             rooms: Mutex::new(HashMap::new()),
             nickname: Mutex::new(nickname),
             rendezvous,
+            drop_acks: Mutex::new(None),
+            restored: Default::default(),
         });
         Self { shared }
     }
@@ -479,8 +571,40 @@ impl Rooms {
             .unwrap_or_else(PoisonError::into_inner) = nickname.to_owned();
     }
 
+    /// Id of a room for the UI: hex of the secret, or `dm-<friend>` for a direct chat (its
+    /// secret never leaves the core).
+    pub(crate) fn public_id(&self, secret: &RoomSecret) -> String {
+        match self.shared.lock().get(&secret.0).and_then(|l| l.dm.as_ref().map(|d| d.friend)) {
+            Some(friend) => format!("{DM_PREFIX}{friend}"),
+            None => secret.hex(),
+        }
+    }
+
+    fn dm_friend(&self, secret: &RoomSecret) -> Option<EndpointId> {
+        self.shared.lock().get(&secret.0).and_then(|l| l.dm.as_ref().map(|d| d.friend))
+    }
+
+    fn pending_set(&self, secret: &RoomSecret) -> HashSet<EventKey> {
+        self.shared.db.pending_keys(&secret.0).unwrap_or_default().into_iter().collect()
+    }
+
     fn event_dto(&self, secret: &RoomSecret, key: &EventKey, ev: &Unsigned) -> Value {
+        let pending = self.dm_friend(secret).map(|_| self.pending_set(secret));
+        self.event_dto_ext(secret, key, ev, pending.as_ref(), false)
+    }
+
+    /// `pending`: unacknowledged own events of a direct chat; `live`: came by gossip.
+    fn event_dto_ext(
+        &self,
+        secret: &RoomSecret,
+        key: &EventKey,
+        ev: &Unsigned,
+        pending: Option<&HashSet<EventKey>>,
+        live: bool,
+    ) -> Value {
         let author = EndpointId::from_bytes(&ev.author).ok();
+        let mine = author == Some(self.shared.me);
+        let friend = self.dm_friend(secret);
         let nickname = author.and_then(|a| {
             if a == self.shared.me {
                 return Some(self.shared.nickname());
@@ -492,19 +616,27 @@ impl Rooms {
         });
         json!({
             "id": cursor(key),
-            "room": secret.hex(),
+            "room": self.public_id(secret),
             "author": author.map(|a| a.to_string()).unwrap_or_default(),
             "author_nickname": nickname,
             "lamport": ev.lamport,
             "wall_time": ev.wall_time,
-            "mine": author == Some(self.shared.me),
+            "mine": mine,
             "body": body_json(&ev.body),
+            "dm": friend.map(|f| f.to_string()),
+            "delivered": friend.filter(|_| mine).map(|_| !pending.is_some_and(|p| p.contains(key))),
+            "live": live,
         })
     }
 
     /// Validates, applies and stores an event; emits it to the UI when new.
     /// Returns the cursor of the event when it was accepted (new or already known).
     fn ingest(&self, secret: &RoomSecret, signed: &SignedEvent) -> Option<EventKey> {
+        self.ingest_ex(secret, signed, false).map(|(k, _)| k)
+    }
+
+    /// [`Self::ingest`] that also tells whether the event is new; `live` = came by gossip.
+    fn ingest_ex(&self, secret: &RoomSecret, signed: &SignedEvent, live: bool) -> Option<(EventKey, bool)> {
         let topic = *secret.topic_id().as_bytes();
         let ev = signed.verify(&topic)?;
         let key = EventKey {
@@ -551,7 +683,7 @@ impl Rooms {
                     let from = EndpointId::from_bytes(&ev.ev.author).unwrap_or(self.shared.me);
                     let _ = ch.releases.send(ChannelIn::Doc { doc: doc.clone(), from });
                 }
-                return Some(key);
+                return Some((key, true));
             }
             if meta_changed {
                 self.save_record(secret);
@@ -560,13 +692,31 @@ impl Rooms {
                 if let Some(ch) = self.shared.lock().get(&secret.0).and_then(|l| l.channel.as_ref()) {
                     let _ = ch.releases.send(ChannelIn::Release(manifest.clone()));
                 }
-                return Some(key);
+                return Some((key, true));
             }
+            let friend = self.dm_friend(secret);
+            if let Some(friend) = friend
+                && *friend.as_bytes() == ev.ev.author
+                && matches!(ev.ev.body, Body::Chat { .. } | Body::FileShared { .. })
+            {
+                // Unread by arrival, not by Lamport time (research R8). History from before
+                // this friendship (a copy kept by the friend) is not new.
+                let wall = ev.ev.wall_time;
+                let counted = self.shared.db.update_dm(&secret.0, |rec| {
+                    if wall.saturating_add(DM_CLOCK_SKEW) >= rec.joined_at {
+                        rec.unread = rec.unread.saturating_add(1);
+                    }
+                });
+                if matches!(counted, Ok(Some(_))) {
+                    self.shared.bus.emit(CoreEvent::FriendUpdate(json!({ "endpoint_id": friend.to_string() })));
+                }
+            }
+            let pending = friend.map(|_| self.pending_set(secret));
             self.shared
                 .bus
-                .emit(CoreEvent::RoomEvent(self.event_dto(secret, &key, &ev.ev)));
+                .emit(CoreEvent::RoomEvent(self.event_dto_ext(secret, &key, &ev.ev, pending.as_ref(), live)));
         }
-        Some(key)
+        Some((key, added))
     }
 
     fn save_record(&self, secret: &RoomSecret) {
@@ -588,13 +738,16 @@ impl Rooms {
 
     /// Creates, signs, stores and broadcasts our own event.
     async fn publish_event(&self, secret: &RoomSecret, body: Body) -> Result<(EventKey, Value)> {
-        let (lamport, sender) = {
+        let (lamport, sender, dm) = {
             let rooms = self.shared.lock();
             let live = rooms
                 .get(&secret.0)
                 .ok_or_else(|| CoreError::NotFound("room".into()))?;
+            if live.dm.as_ref().is_some_and(|d| d.removed) {
+                return Err(CoreError::FriendRemoved);
+            }
             // A relayed event may carry any Lamport time, u64::MAX included.
-            (live.lamport.saturating_add(1), live.sender.clone())
+            (live.lamport.saturating_add(1), live.sender.clone(), live.dm.is_some())
         };
         let ev = Unsigned {
             room: *secret.topic_id().as_bytes(),
@@ -607,12 +760,32 @@ impl Rooms {
             return Err(CoreError::Internal("invalid room event".into()));
         }
         let signed = SignedEvent::create(&self.shared.key, &ev);
+        if dm {
+            // Pending before the event exists, so that no ack can race ahead of it.
+            let key = EventKey { lamport, id: signed.id() };
+            self.shared.db.add_pending(&secret.0, &key)?;
+        }
         let key = self
             .ingest(secret, &signed)
             .ok_or_else(|| CoreError::Internal("room event rejected".into()))?;
         if let Some(sender) = sender {
-            let msg = RoomMsg::Event(signed);
-            let _ = sender.broadcast(seal_msg(secret, &msg)).await;
+            let msg = seal_msg(secret, &RoomMsg::Event(signed));
+            let sent = if msg.len() > sender.max_content_size() {
+                tracing::debug!(bytes = msg.len(), "room event too big for gossip");
+                false
+            } else {
+                match sender.broadcast(msg).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::debug!("room event broadcast: {e}");
+                        false
+                    }
+                }
+            };
+            // The friend pulls what gossip could not carry (research R4).
+            if dm && !sent {
+                self.send_dm(secret, DmMsg::Nudge).await;
+            }
         }
         Ok((key, self.event_dto(secret, &key, &ev)))
     }
@@ -652,7 +825,8 @@ impl Rooms {
                     };
                     match msg {
                         RoomMsg::Event(signed) => {
-                            self.ingest(&secret, &signed);
+                            let accepted = self.ingest_ex(&secret, &signed, true);
+                            self.ack_live(&secret, &signed, accepted.is_some()).await;
                         }
                         RoomMsg::Presence {
                             endpoint_id,
@@ -663,6 +837,7 @@ impl Rooms {
                             }
                         }
                         RoomMsg::Announce(a) => self.on_announce(&secret, a),
+                        RoomMsg::Dm(m) => self.on_dm(&secret, m).await,
                     }
                 }
                 Event::NeighborUp(peer) => {
@@ -686,6 +861,9 @@ impl Rooms {
             let Some(live) = rooms.get_mut(&secret.0) else {
                 return;
             };
+            if live.dm.as_ref().is_some_and(|d| d.friend != id) {
+                return;
+            }
             let nickname: String = nickname.chars().take(64).collect();
             let ttl = live.presence_ttl;
             let prev = live.presence.insert(id, (nickname.clone(), Instant::now()));
@@ -693,6 +871,15 @@ impl Rooms {
         };
         self.remember_peer(secret, id);
         if changed {
+            if self.dm_friend(secret) == Some(id)
+                && let Ok(Some(mut f)) = self.shared.db.get_friend(id.as_bytes())
+            {
+                let nick: String = nickname.chars().take(64).collect();
+                if !nick.is_empty() && f.nickname != nick {
+                    f.nickname = nick;
+                    let _ = self.shared.db.put_friend(&f);
+                }
+            }
             self.emit_presence(secret);
         }
     }
@@ -700,9 +887,12 @@ impl Rooms {
     fn emit_presence(&self, secret: &RoomSecret) {
         let online = self.presence(secret);
         self.shared.bus.emit(CoreEvent::RoomPresence {
-            id: secret.hex(),
+            id: self.public_id(secret),
             online,
         });
+        if let Some(friend) = self.dm_friend(secret) {
+            self.shared.bus.emit(CoreEvent::FriendUpdate(json!({ "endpoint_id": friend.to_string() })));
+        }
     }
 
     /// Online members including us.
@@ -777,6 +967,64 @@ impl Rooms {
         ch.announces.insert(id, (a, Instant::now()));
     }
 
+    /// Delivery messages of a direct chat (research R4); ignored elsewhere.
+    async fn on_dm(&self, secret: &RoomSecret, msg: DmMsg) {
+        let Some(friend) = self.dm_friend(secret) else { return };
+        match msg {
+            DmMsg::Nudge => {
+                // Answers with an ack even when the pull brings nothing (a lost ack).
+                let this = self.clone_handle();
+                let secret = *secret;
+                tokio::spawn(async move {
+                    let _ = this.catch_up_from(&secret, friend).await;
+                });
+            }
+            DmMsg::Ack { mut ids, through } => {
+                ids.truncate(MAX_ACK_IDS);
+                let gone = self.shared.db.remove_pending(&secret.0, &ids, through).unwrap_or_default();
+                if !gone.is_empty() {
+                    self.shared.bus.emit(CoreEvent::DmDelivered {
+                        id: self.public_id(secret),
+                        event_ids: gone.iter().map(cursor).collect(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Sends a delivery message of a direct chat.
+    async fn send_dm(&self, secret: &RoomSecret, msg: DmMsg) {
+        let sender = self.shared.lock().get(&secret.0).and_then(|l| l.sender.clone());
+        if let Some(sender) = sender {
+            let _ = sender.broadcast(seal_msg(secret, &RoomMsg::Dm(msg))).await;
+        }
+    }
+
+    /// Acks a live event of the friend once the catch-up of this session is done; before
+    /// that, the ack `through` the watermark covers it.
+    async fn ack_live(&self, secret: &RoomSecret, signed: &SignedEvent, accepted: bool) {
+        if !accepted {
+            return;
+        }
+        let ready = self
+            .shared
+            .lock()
+            .get(&secret.0)
+            .and_then(|l| l.dm.as_ref())
+            .is_some_and(|d| d.acked_live);
+        if !ready {
+            return;
+        }
+        let Some(friend) = self.dm_friend(secret) else { return };
+        let from_friend = postcard::from_bytes::<Unsigned>(&signed.payload).is_ok_and(|u| u.author == *friend.as_bytes());
+        if from_friend {
+            if self.debug_drop_ack(secret) {
+                return;
+            }
+            self.send_dm(secret, DmMsg::Ack { ids: vec![signed.id()], through: None }).await;
+        }
+    }
+
     fn remember_peer(&self, secret: &RoomSecret, peer: EndpointId) {
         let db = &self.shared.db;
         let mut peers = db.get_room_peers(&secret.0).unwrap_or_default();
@@ -793,18 +1041,91 @@ impl Rooms {
 
     async fn catch_up_from(&self, secret: &RoomSecret, peer: EndpointId) -> std::result::Result<(), PullError> {
         let after = self.catch_up_start(secret);
-        let events = sync::pull(&self.shared.endpoint, peer, secret, after).await?;
+        let friend = self.dm_friend(secret);
+        if friend.is_some_and(|f| f != peer) {
+            return Err(PullError::Failed);
+        }
+        let events = match sync::pull(&self.shared.endpoint, peer, secret, after).await {
+            Ok(e) => e,
+            Err(e) => {
+                if e == PullError::Unknown && friend.is_some() {
+                    self.on_peer_forgot_dm(secret);
+                }
+                return Err(e);
+            }
+        };
+        let topic = *secret.topic_id().as_bytes();
+        let mut max_key = None;
+        let mut new_chats = 0u32;
+        let joined_at = self.shared.db.get_dm(&secret.0).ok().flatten().map(|r| r.joined_at).unwrap_or(0);
         for e in &events {
-            self.ingest(secret, e);
+            if let Some((key, added)) = self.ingest_ex(secret, e, false) {
+                max_key = max_key.max(Some(key));
+                if added
+                    && friend.is_some()
+                    && e.verify(&topic).is_some_and(|ev| {
+                        friend.is_some_and(|f| ev.ev.author == *f.as_bytes())
+                            && matches!(ev.ev.body, Body::Chat { .. })
+                            && ev.ev.wall_time.saturating_add(DM_CLOCK_SKEW) >= joined_at
+                    })
+                {
+                    new_chats += 1;
+                }
+            }
+        }
+        if let Some(friend) = friend {
+            let complete = events.len() < sync::MAX_EVENTS;
+            let synced = {
+                let mut rooms = self.shared.lock();
+                let Some(dm) = rooms.get_mut(&secret.0).and_then(|l| l.dm.as_mut()) else {
+                    return Ok(());
+                };
+                if complete {
+                    dm.synced = dm.synced.max(max_key);
+                }
+                dm.acked_live = true;
+                dm.synced
+            };
+            let _ = self.shared.db.update_dm(&secret.0, |rec| {
+                rec.synced = rec.synced.max(synced);
+            });
+            if new_chats > 0 {
+                self.shared.bus.emit(CoreEvent::DmCaughtUp { friend: friend.to_string(), count: new_chats });
+            }
+            if !self.debug_drop_ack(secret) {
+                self.send_dm(secret, DmMsg::Ack { ids: Vec::new(), through: synced }).await;
+            }
         }
         Ok(())
+    }
+
+    /// The friend's node answered that it has no such chat: it removed us (research R7).
+    fn on_peer_forgot_dm(&self, secret: &RoomSecret) {
+        let friend = {
+            let mut rooms = self.shared.lock();
+            let Some(dm) = rooms.get_mut(&secret.0).and_then(|l| l.dm.as_mut()) else { return };
+            if dm.removed || !dm.friend_seen {
+                return;
+            }
+            dm.removed = true;
+            dm.friend
+        };
+        if let Ok(Some(mut f)) = self.shared.db.get_friend(friend.as_bytes()) {
+            f.removed_by_peer = true;
+            let _ = self.shared.db.put_friend(&f);
+        }
+        self.shared.bus.emit(CoreEvent::FriendUpdate(json!({ "endpoint_id": friend.to_string() })));
     }
 
     /// Peers that may be online: rendezvous record and the local cache.
     async fn bootstrap_candidates(&self, secret: &RoomSecret, extra: &[EndpointId]) -> Vec<EndpointId> {
         let me = self.shared.me;
         let mut out: Vec<EndpointId> = extra.to_vec();
-        if let Some(r) = &self.shared.rendezvous {
+        let friend = self.dm_friend(secret);
+        if let Some(f) = friend {
+            // A direct chat has no rendezvous record: the friend is known.
+            out.insert(0, f);
+        } else if let Some(r) = &self.shared.rendezvous {
             out.extend(r.resolve(&secret.spot()).await);
         }
         for b in self.shared.db.get_room_peers(&secret.0).unwrap_or_default() {
@@ -824,6 +1145,9 @@ impl Rooms {
         let Some(r) = &self.shared.rendezvous else {
             return;
         };
+        if self.dm_friend(secret).is_some() {
+            return;
+        }
         let (online, channel) = self
             .shared
             .lock()
@@ -852,7 +1176,7 @@ impl Rooms {
     }
 
     fn spawn_publish(&self, secret: RoomSecret) {
-        if self.shared.rendezvous.is_none() {
+        if self.shared.rendezvous.is_none() || self.dm_friend(&secret).is_some() {
             return;
         }
         let this = self.clone_handle();
@@ -860,7 +1184,13 @@ impl Rooms {
     }
 
     fn load_live(&self, secret: RoomSecret, rec: &RoomRecord) {
+        self.load_live_with(secret, rec, |_| {});
+    }
+
+    /// Rebuilds the state from the log; `init` runs before the log is applied.
+    fn load_live_with(&self, secret: RoomSecret, rec: &RoomRecord, init: impl FnOnce(&mut Live)) {
         let mut live = Live::new(secret, rec);
+        init(&mut live);
         let topic = live.topic;
         let mut after = None;
         loop {
@@ -949,7 +1279,7 @@ impl Rooms {
                     break;
                 }
                 Err(PullError::RoomFull) => full = true,
-                Err(PullError::Failed) => {}
+                Err(PullError::Failed | PullError::Unknown) => {}
             }
         }
         let Some(events) = history else {
@@ -1031,7 +1361,192 @@ impl Rooms {
                 this.publish_rendezvous(&secret).await;
             });
         }
+        let removed: HashSet<[u8; 32]> = self
+            .shared
+            .db
+            .list_friends()?
+            .into_iter()
+            .filter(|f| f.removed_by_peer)
+            .map(|f| f.endpoint_id)
+            .collect();
+        for (id, rec) in self.shared.db.list_dms()? {
+            let Ok(friend) = EndpointId::from_bytes(&rec.friend) else { continue };
+            let secret = RoomSecret(id);
+            self.open_dm(secret, friend, &rec, removed.contains(&rec.friend), false).await;
+        }
+        self.shared.restored.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+
+    // ---- direct chats (specs/004-friends-direct-messages) --------------------------------
+
+    /// Loads a direct chat and joins it in the background: catch-up at the friend first,
+    /// then (for a new friendship) `Join`, so that our next events get a fresh Lamport time.
+    /// An open chat is reset instead: watermark cleared, `removed` dropped (research R7).
+    pub(crate) async fn open_dm(&self, secret: RoomSecret, friend: EndpointId, rec: &DmRecord, removed: bool, join: bool) {
+        let exists = {
+            let mut rooms = self.shared.lock();
+            match rooms.get_mut(&secret.0).and_then(|l| l.dm.as_mut()) {
+                Some(dm) => {
+                    dm.synced = rec.synced;
+                    dm.removed = removed;
+                    true
+                }
+                None => false,
+            }
+        };
+        if !exists {
+            let room = RoomRecord {
+                id: secret.0,
+                name: String::new(),
+                member_limit: 2,
+                created_by: None,
+                joined_at: rec.joined_at,
+                last_read: None,
+            };
+            self.load_live_with(secret, &room, |live| {
+                let mut dm = DmLive::new(self.shared.me, friend, rec.synced);
+                dm.removed = removed;
+                live.dm = Some(dm);
+            });
+        }
+        if join {
+            // A new friendship: history kept from an earlier one says nothing about
+            // whether the friend has opened this chat yet, so an `Unknown` answer
+            // must not mark it removed until the friend's new events arrive.
+            if let Some(dm) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.dm.as_mut()) {
+                dm.friend_seen = false;
+            }
+        }
+        let this = self.clone_handle();
+        tokio::spawn(async move {
+            if !exists {
+                let bootstrap = this.bootstrap_candidates(&secret, &[]).await;
+                if let Err(e) = this.subscribe(secret, bootstrap).await {
+                    tracing::warn!("dm subscribe: {e}");
+                    return;
+                }
+            } else {
+                let sender = this.shared.lock().get(&secret.0).and_then(|l| l.sender.clone());
+                if let Some(sender) = sender {
+                    let _ = sender.join_peers(vec![friend]).await;
+                }
+            }
+            let _ = this.catch_up_from(&secret, friend).await;
+            if join {
+                let nickname = this.shared.nickname();
+                if let Err(e) = this.publish_event(&secret, Body::Join { nickname }).await {
+                    tracing::debug!("dm join: {e}");
+                }
+            }
+            this.send_presence(&secret).await;
+        });
+    }
+
+    /// Leaves a direct chat (no `Leave` event: the friend learns it by `Removed`).
+    pub(crate) fn close_dm(&self, secret: &RoomSecret) {
+        let live = self.shared.lock().remove(&secret.0);
+        if let Some(mut l) = live
+            && let Some(t) = l.task.take()
+        {
+            t.abort();
+        }
+    }
+
+    /// Secret of the open direct chat with `friend`.
+    pub(crate) fn dm_of(&self, friend: &EndpointId) -> Option<RoomSecret> {
+        self.shared
+            .lock()
+            .values()
+            .find(|l| l.dm.as_ref().is_some_and(|d| d.friend == *friend))
+            .map(|l| l.secret)
+    }
+
+    pub(crate) fn dm_online(&self, secret: &RoomSecret) -> bool {
+        let rooms = self.shared.lock();
+        rooms.get(&secret.0).is_some_and(|l| l.dm.as_ref().is_some_and(|d| l.online().contains(&d.friend)))
+    }
+
+    /// Marks the chat as removed by the friend (`Removed` received).
+    pub(crate) fn dm_set_removed(&self, secret: &RoomSecret) {
+        if let Some(dm) = self.shared.lock().get_mut(&secret.0).and_then(|l| l.dm.as_mut()) {
+            dm.removed = true;
+        }
+    }
+
+    /// Nudges, reconnects and probes direct chats (research R4–R5). Called every second.
+    async fn dm_tick(&self, secret: &RoomSecret) {
+        enum Act {
+            Nothing,
+            Nudge,
+            Rejoin(EndpointId, bool),
+        }
+        let has_pending = !self.shared.db.pending_keys(&secret.0).unwrap_or_default().is_empty();
+        let act = {
+            let mut rooms = self.shared.lock();
+            let Some(live) = rooms.get_mut(&secret.0) else { return };
+            let online = live.online();
+            let Some(dm) = live.dm.as_mut() else { return };
+            let due = |t: Option<Instant>, every: Duration| t.is_none_or(|t| t.elapsed() >= every);
+            if online.contains(&dm.friend) {
+                if has_pending && due(dm.last_nudge, DM_NUDGE_EVERY) {
+                    dm.last_nudge = Some(Instant::now());
+                    Act::Nudge
+                } else {
+                    Act::Nothing
+                }
+            } else if due(dm.last_rejoin, DM_REJOIN_EVERY) {
+                dm.last_rejoin = Some(Instant::now());
+                let probe = due(dm.last_probe, DM_PROBE_EVERY);
+                if probe {
+                    dm.last_probe = Some(Instant::now());
+                }
+                Act::Rejoin(dm.friend, probe)
+            } else {
+                Act::Nothing
+            }
+        };
+        match act {
+            Act::Nothing => {}
+            Act::Nudge => self.send_dm(secret, DmMsg::Nudge).await,
+            Act::Rejoin(friend, probe) => {
+                // In the background: a slow subscribe must not hold up the tick of
+                // every other room (`last_rejoin` keeps these 30 s apart).
+                let this = self.clone_handle();
+                let secret = *secret;
+                tokio::spawn(async move {
+                    let sender = this.shared.lock().get(&secret.0).and_then(|l| l.sender.clone());
+                    match sender {
+                        Some(sender) => {
+                            let _ = sender.join_peers(vec![friend]).await;
+                        }
+                        None => {
+                            let bootstrap = this.bootstrap_candidates(&secret, &[]).await;
+                            let _ = this.subscribe(secret, bootstrap).await;
+                        }
+                    }
+                    if probe {
+                        let _ = this.catch_up_from(&secret, friend).await;
+                    }
+                });
+            }
+        }
+    }
+
+    /// Test hook: the next acks of this chat are dropped.
+    pub(crate) fn debug_drop_acks(&self, secret: &RoomSecret, n: u32) {
+        *self.shared.drop_acks.lock().unwrap_or_else(PoisonError::into_inner) = Some((secret.0, n));
+    }
+
+    fn debug_drop_ack(&self, secret: &RoomSecret) -> bool {
+        let mut g = self.shared.drop_acks.lock().unwrap_or_else(PoisonError::into_inner);
+        match g.as_mut() {
+            Some((s, n)) if *s == secret.0 && *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) async fn leave(&self, secret: &RoomSecret) -> Result<()> {
@@ -1098,16 +1613,26 @@ impl Rooms {
             .shared
             .db
             .room_events_before::<SignedEvent>(&secret.0, before, limit.clamp(1, 500))?;
+        let pending = self.dm_friend(secret).map(|_| self.pending_set(secret));
         Ok(page
             .into_iter()
             .filter_map(|(key, signed)| {
                 let ev = signed.verify(&topic)?;
-                Some(self.event_dto(secret, &key, &ev.ev))
+                Some(self.event_dto_ext(secret, &key, &ev.ev, pending.as_ref(), false))
             })
             .collect())
     }
 
     pub(crate) fn mark_read(&self, secret: &RoomSecret) -> Result<()> {
+        if let Some(rec) = self.shared.db.get_dm(&secret.0)? {
+            if rec.unread != 0 {
+                self.shared.db.update_dm(&secret.0, |r| r.unread = 0)?;
+                if let Some(friend) = self.dm_friend(secret) {
+                    self.shared.bus.emit(CoreEvent::FriendUpdate(json!({ "endpoint_id": friend.to_string() })));
+                }
+            }
+            return Ok(());
+        }
         let last = self
             .shared
             .db
@@ -1216,6 +1741,7 @@ impl Rooms {
                 self.emit_presence(&secret);
             }
             self.channel_tick(&secret).await;
+            self.dm_tick(&secret).await;
             if publish {
                 if let Some(l) = self.shared.lock().get_mut(&secret.0) {
                     l.last_publish = Some(Instant::now());
@@ -1560,6 +2086,10 @@ impl crate::Node {
     }
 
     fn joined(&self, id: &str) -> Result<RoomSecret> {
+        if let Some(friend) = id.strip_prefix(DM_PREFIX) {
+            let friend: EndpointId = friend.parse().map_err(|_| CoreError::RoomNotFound)?;
+            return self.inner.rooms.dm_of(&friend).ok_or(CoreError::RoomNotFound);
+        }
         let secret = Self::room_secret(id)?;
         if self.inner.rooms.shared.lock().contains_key(&secret.0) {
             Ok(secret)
@@ -1573,6 +2103,9 @@ impl crate::Node {
     }
 
     pub async fn room_join(&self, id_text: &str) -> Result<RoomInfo> {
+        if crate::friend::code::classify(id_text) == crate::friend::code::Kind::Friend {
+            return Err(CoreError::FriendCodeInRoomField);
+        }
         self.inner.rooms.join(id_text, &[]).await
     }
 
@@ -1591,6 +2124,9 @@ impl crate::Node {
     }
 
     pub async fn room_leave(&self, id: &str) -> Result<()> {
+        if id.starts_with(DM_PREFIX) {
+            return Err(CoreError::Internal("a direct chat is removed with friend_remove".into()));
+        }
         let secret = Self::room_secret(id)?;
         self.inner.rooms.leave(&secret).await
     }
@@ -1755,6 +2291,85 @@ mod tests {
         live.apply(&own_remove);
         assert!(live.files.is_empty());
         assert_eq!(live.lamport, 5);
+    }
+
+    fn dm_live() -> (Live, SecretKey, SecretKey, SecretKey) {
+        let me = SecretKey::from_bytes(&[1; 32]);
+        let friend = SecretKey::from_bytes(&[2; 32]);
+        let stranger = SecretKey::from_bytes(&[3; 32]);
+        let secret = RoomSecret([5; 16]);
+        let rec = RoomRecord { id: secret.0, name: String::new(), member_limit: 2, created_by: None, joined_at: 0, last_read: None };
+        let mut live = Live::new(secret, &rec);
+        live.dm = Some(DmLive::new(me.public(), friend.public(), None));
+        (live, me, friend, stranger)
+    }
+
+    #[test]
+    fn dm_rules() {
+        let (mut live, me, friend, stranger) = dm_live();
+        let topic = live.topic;
+        let chat = |k: &SecretKey, l| event(topic, k, l, Body::Chat { text: "hi".into() });
+        assert!(live.admits(&chat(&me, 1)));
+        assert!(live.admits(&chat(&friend, 2)));
+        assert!(!live.admits(&chat(&stranger, 3)), "a third author is rejected");
+        assert!(live.admits(&event(topic, &friend, 4, Body::Join { nickname: "f".into() })));
+        assert!(!live.admits(&event(topic, &me, 5, Body::Meta { name: "x".into(), member_limit: 2 })));
+        assert!(!live.admits(&event(topic, &friend, 6, Body::Leave)));
+        let file = event(
+            topic,
+            &friend,
+            7,
+            Body::FileShared { root_hash: [9; 32], name: "f".into(), size: 1, file_count: 1, invite: "qbl1x".into() },
+        );
+        assert!(live.admits(&file));
+        live.apply(&file);
+        assert!(!live.admits(&event(topic, &me, 8, Body::FileRemoved { root_hash: [9; 32] })));
+        assert!(live.admits(&event(topic, &friend, 9, Body::FileRemoved { root_hash: [9; 32] })));
+    }
+
+    #[test]
+    fn dm_sync_serves_only_the_friend() {
+        let (mut live, me, friend, stranger) = dm_live();
+        assert!(live.admits_client(&friend.public()));
+        assert!(!live.admits_client(&stranger.public()), "a third node gets nothing");
+        assert!(!live.admits_client(&me.public()));
+        // Even a stranger seen in the room (nickname known) is not served.
+        live.nicknames.insert(stranger.public(), "s".into());
+        assert!(!live.admits_client(&stranger.public()));
+    }
+
+    #[test]
+    fn dm_catch_up_uses_the_watermark() {
+        let (mut live, me, _, _) = dm_live();
+        live.apply(&event(live.topic, &me, 5000, Body::Chat { text: "x".into() }));
+        assert_eq!(live.catch_up_after(), None, "no watermark: the whole log");
+        let mark = EventKey { lamport: 17, id: [4; 32] };
+        live.dm.as_mut().unwrap().synced = Some(mark);
+        assert_eq!(live.catch_up_after(), Some(mark));
+    }
+
+    /// The enum of a 003 node: it skips `RoomMsg::Dm` and still reads its own messages.
+    #[test]
+    fn v003_decoder_skips_dm() {
+        #[derive(Debug, Serialize, Deserialize)]
+        enum RoomMsg003 {
+            Event(SignedEvent),
+            Presence { endpoint_id: [u8; 32], nickname: String },
+            Announce(AnnounceV1),
+        }
+        let (presence, event) = v002_messages();
+        for msg in [presence, event] {
+            let bytes = postcard::to_stdvec(&msg).unwrap();
+            assert!(postcard::from_bytes::<RoomMsg003>(&bytes).is_ok());
+        }
+        for dm in [
+            DmMsg::Nudge,
+            DmMsg::Ack { ids: vec![[1; 32]], through: Some(EventKey { lamport: 1, id: [2; 32] }) },
+        ] {
+            let bytes = postcard::to_stdvec(&RoomMsg::Dm(dm.clone())).unwrap();
+            assert!(postcard::from_bytes::<RoomMsg003>(&bytes).is_err(), "003 skips Dm");
+            assert!(matches!(postcard::from_bytes::<RoomMsg>(&bytes).unwrap(), RoomMsg::Dm(d) if d == dm));
+        }
     }
 
     fn channel_live(publisher: PublisherPub) -> (Live, mpsc::UnboundedReceiver<ChannelIn>) {

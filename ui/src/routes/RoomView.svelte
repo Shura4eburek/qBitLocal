@@ -14,6 +14,8 @@
     LogIn,
     LogOut,
     MessageSquare,
+    Pencil,
+    UserMinus,
     Paperclip,
     Send,
     Settings2,
@@ -24,6 +26,7 @@
   import {
     api,
     isTauri,
+    type FriendDto,
     type OnlinePeerDto,
     type RoomDto,
     type RoomEventDto,
@@ -57,9 +60,16 @@
   export interface RoomViewProps {
     room: RoomDto;
     onBack: () => void;
+    /** Direct chat with this friend (specs/004): no room ID, no leave, delivery marks. */
+    friend?: FriendDto | null;
+    onRename?: () => void;
+    onRemove?: () => void;
   }
 
-  let { room, onBack }: RoomViewProps = $props();
+  let { room, onBack, friend = null, onRename, onRemove }: RoomViewProps = $props();
+
+  const isDm = $derived(friend !== null);
+  const dmRemoved = $derived(friend?.removed_by_peer ?? false);
 
   const MAX_MESSAGE_LEN = 4000;
 
@@ -92,7 +102,9 @@
   let leaving = $state(false);
 
   const roomId = $derived(room.id);
-  const messages = $derived($roomMessagesByRoom[roomId] ?? []);
+  const allMessages = $derived($roomMessagesByRoom[roomId] ?? []);
+  // A direct chat hides the technical Join of the two friends.
+  const messages = $derived(isDm ? allMessages.filter((ev) => ev.body.type !== 'Join') : allMessages);
   const files = $derived($roomFilesByRoom[roomId] ?? []);
   const presence = $derived($roomPresenceByRoom[roomId] ?? []);
   const pagination = $derived(
@@ -129,7 +141,7 @@
 
   const draftTrimmed = $derived(draft.trim());
   const draftTooLong = $derived(draft.length > MAX_MESSAGE_LEN);
-  const canSend = $derived(draftTrimmed.length > 0 && !draftTooLong && !sending);
+  const canSend = $derived(draftTrimmed.length > 0 && !draftTooLong && !sending && !dmRemoved);
 
   function peerLabel(peer: Pick<OnlinePeerDto, 'endpoint_id' | 'nickname'>): string {
     const nick = peer.nickname?.trim();
@@ -472,18 +484,24 @@
 
       <div class="title-block">
         <div class="title-row">
-          <h1 class="room-title" title={room.name}>{room.name}</h1>
-          <Badge
-            variant={onlinePeers.length > 0 ? 'success' : 'neutral'}
-            size="sm"
-            dot={onlinePeers.length > 0}
-            class="tabular-nums"
-          >
-            {t('rooms.memberLimitCount', {
-              online: onlinePeers.length || room.online_count,
-              limit: room.member_limit,
-            })}
-          </Badge>
+          <h1 class="room-title" title={friend?.endpoint_id ?? room.name}>{room.name}</h1>
+          {#if friend}
+            <Badge variant={friend.online ? 'success' : 'neutral'} size="sm" dot={friend.online}>
+              {friend.online ? t('friends.online') : t('friends.offline')}
+            </Badge>
+          {:else}
+            <Badge
+              variant={onlinePeers.length > 0 ? 'success' : 'neutral'}
+              size="sm"
+              dot={onlinePeers.length > 0}
+              class="tabular-nums"
+            >
+              {t('rooms.memberLimitCount', {
+                online: onlinePeers.length || room.online_count,
+                limit: room.member_limit,
+              })}
+            </Badge>
+          {/if}
         </div>
       </div>
 
@@ -516,6 +534,16 @@
     </div>
 
     <div class="header-actions">
+      {#if isDm}
+      <Button variant="ghost" size="sm" onclick={() => onRename?.()}>
+        <Pencil size={14} />
+        {t('friends.rename.action')}
+      </Button>
+      <Button variant="danger" size="sm" onclick={() => onRemove?.()}>
+        <UserMinus size={14} />
+        {t('friends.remove.action')}
+      </Button>
+      {:else}
       <Button
         variant={showOnlinePanel ? 'secondary' : 'ghost'}
         size="sm"
@@ -541,8 +569,13 @@
         <LogOut size={14} />
         {t('rooms.view.leave')}
       </Button>
+      {/if}
     </div>
   </header>
+
+  {#if dmRemoved}
+    <div class="dm-banner" role="status">{t('friends.removedByPeerBanner')}</div>
+  {/if}
 
   <div class="room-body">
     <section class="room-main" aria-label={activeTab === 'chat' ? t('rooms.view.tabChat') : t('rooms.view.tabFiles')}>
@@ -601,6 +634,16 @@
                           </time>
                         </header>
                         <p class="msg-text">{ev.body.text}</p>
+                        {#if isDm && ev.mine && ev.delivered !== null}
+                          <span class="msg-delivery {ev.delivered ? 'is-delivered' : ''}">
+                            {#if ev.delivered}
+                              <Check size={11} />
+                              {t('friends.delivery.delivered')}
+                            {:else}
+                              {t('friends.delivery.pending')}
+                            {/if}
+                          </span>
+                        {/if}
                       </article>
                     </div>
                   {:else if ev.body.type === 'FileShared'}
@@ -664,7 +707,7 @@
                 rows={1}
                 placeholder={t('rooms.view.chat.inputPlaceholder')}
                 aria-label={t('rooms.view.chat.inputPlaceholder')}
-                disabled={sending}
+                disabled={sending || dmRemoved}
                 oninput={resizeComposer}
                 onkeydown={handleComposerKeydown}
                 class="composer-input"
@@ -811,6 +854,11 @@
                             <FolderOpen size={14} />
                           </Button>
                         {/if}
+                      {:else if status.kind === 'downloading' && friend && !friend.online && !file.mine}
+                        <Badge variant="neutral" size="sm">
+                          <Download size={12} />
+                          {t('friends.dm.friendOffline')}
+                        </Badge>
                       {:else if status.kind === 'downloading'}
                         <Badge variant="accent" size="sm" class="tabular-nums">
                           <Download size={12} />
@@ -854,7 +902,7 @@
       {/if}
     </section>
 
-    {#if showOnlinePanel}
+    {#if showOnlinePanel && !isDm}
       <aside class="online-panel" aria-label={t('rooms.view.onlineTitle')}>
         <div class="online-head">
           <h2 class="online-title">{t('rooms.view.onlineTitle')}</h2>
@@ -1172,6 +1220,28 @@
 
   .msg-bubble.is-mine .msg-author {
     color: var(--color-text);
+  }
+
+  .msg-delivery {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    align-self: flex-end;
+    margin-top: var(--space-1);
+    font-size: var(--text-xs);
+    color: var(--color-text-subtle);
+  }
+
+  .msg-delivery.is-delivered {
+    color: var(--color-success);
+  }
+
+  .dm-banner {
+    padding: var(--space-2) var(--space-6);
+    font-size: var(--text-sm);
+    color: var(--color-danger);
+    background-color: var(--color-surface-subtle);
+    border-bottom: var(--border-width) solid var(--color-border);
   }
 
   .msg-time {

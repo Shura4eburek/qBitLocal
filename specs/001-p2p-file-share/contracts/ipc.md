@@ -54,7 +54,7 @@
 
 ## Notes (US3)
 - `RoomDto { id, id_text, name, member_limit, unread_count, online_count }`. `id` — непрозрачный ключ комнаты для команд; `id_text` — ID для копирования (`qbl-xxxxxx-xxxxxx-…`), его вводят в «Присоединиться».
-- `RoomEventDto { id, room, author, author_nickname?, lamport, wall_time, mine, body }`:
+- `RoomEventDto { id, room, author, author_nickname?, lamport, wall_time, mine, body, dm, delivered, live }`. `dm`/`delivered` — личка (specs/004-friends-direct-messages/contracts/ipc.md), у комнат `null`; `live` — событие пришло по gossip:
   - `id` — непрозрачный курсор (уникален, порядок событий = порядок курсоров); его передают в `room_messages.before` для подгрузки старых;
   - `room` = `RoomDto.id`; `author` — EndpointId; `wall_time` — unix-секунды; `mine` — автор я;
   - `body` (по полю `type`): `{type:"Chat", text}` · `{type:"FileShared", root_hash, name, size, file_count}` · `{type:"FileRemoved", root_hash}` · `{type:"Meta", name, member_limit}` · `{type:"Join", nickname}` · `{type:"Leave"}`.
@@ -69,3 +69,6 @@
 - `onboarded = false` → при старте показывается онбординг (ник и папка загрузок); по завершении UI сохраняет `onboarded = true`.
 - Трей: «Открыть», «Пауза всего / Продолжить всё», «Выход». `close_to_tray` — закрытие окна прячет его в трей; `start_minimized` — при автозапуске окно не показывается.
 
+## Друзья и личка (004)
+
+Команды `friend_*`, события `friend://*` и `room://delivered`, id личек `dm-<endpoint_id>` — в [specs/004-friends-direct-messages/contracts/ipc.md](../../004-friends-direct-messages/contracts/ipc.md).

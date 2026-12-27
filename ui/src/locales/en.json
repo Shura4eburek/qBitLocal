@@ -24,6 +24,7 @@
   "nav": {
     "transfers": "Transfers",
     "rooms": "Rooms",
+    "friends": "Friends",
     "settings": "Settings",
     "showcase": "UI Kit"
   },
@@ -286,6 +287,69 @@
       }
     }
   },
+  "friends": {
+    "title": "Friends",
+    "add": "Add friend",
+    "emptyTitle": "No friends yet",
+    "emptyDescription": "Add a friend using a one-time code to start a private chat and share files directly.",
+    "online": "online",
+    "offline": "offline",
+    "unreadBadge": "{count} unread",
+    "openDm": "Open chat",
+    "newMessagesNotification": "{count} new messages",
+    "removedByPeerBanner": "This user removed you from friends",
+    "delivery": {
+      "pending": "not delivered",
+      "delivered": "delivered"
+    },
+    "addDialog": {
+      "title": "Add friend",
+      "description": "Create a one-time code for your friend or paste a code you received.",
+      "tabCreate": "Create code",
+      "tabRedeem": "I have a code",
+      "createNew": "Create new code",
+      "codeHint": "The code is single-use and valid for 7 days. Do not post it publicly.",
+      "copy": "Copy",
+      "copied": "Copied",
+      "expiresAt": "Valid until {date}",
+      "revoke": "Revoke",
+      "revokedToast": "Code revoked",
+      "noActiveCodes": "No active codes yet",
+      "inputLabel": "Paste friend code",
+      "inputPlaceholder": "qblf1...",
+      "inputEmptyError": "Enter a friend code.",
+      "submit": "Add",
+      "addedToast": "Added “{name}” to friends",
+      "pendingTitle": "Waiting for your friend to come online",
+      "pendingCancel": "Cancel"
+    },
+    "rename": {
+      "action": "Rename",
+      "reset": "Reset name",
+      "title": "Rename friend",
+      "description": "Local alias visible only to you. Leave empty to show your friend's nickname.",
+      "label": "Display name",
+      "placeholder": "Enter a name (up to 64 characters)",
+      "tooLongError": "Name must be at most 64 characters.",
+      "savedToast": "Name updated"
+    },
+    "remove": {
+      "action": "Remove friend",
+      "title": "Remove friend",
+      "confirmDescription": "Remove {name} from friends? Your direct chat and its history will be deleted from this computer.",
+      "confirm": "Remove friend",
+      "removedToast": "Removed {name} from friends"
+    },
+    "dm": {
+      "back": "Back to friends",
+      "historyStart": "Beginning of chat history",
+      "emptyFilesTitle": "No files in this chat yet",
+      "emptyFilesDescription": "Share a file or folder so your friend can download it directly via P2P.",
+      "friendOffline": "Friend offline",
+      "sharedToast": "Shared “{name}” in direct chat",
+      "removedFileToast": "Removed “{name}” from direct chat"
+    }
+  },
   "settings": {
     "title": "Settings",
     "subtitle": "Interface, downloads, network limits, and relay configuration",
@@ -402,6 +466,16 @@
     "RoomFull": "Room is full",
     "Cancelled": "Cancelled",
     "RoomNotFound": "Room not found or no members online",
+    "FriendCodeInvalid": "Invalid friend code",
+    "FriendCodeOwn": "This is your own friend code",
+    "FriendCodeUsed": "This code has already been used or is invalid",
+    "FriendCodeExpired": "This code has expired, ask for a new one",
+    "FriendCodeRevoked": "This code was revoked, ask for a new one",
+    "FriendCodeInRoomField": "This is a friend code — paste it in “Friends → Add friend”",
+    "RoomIdInFriendField": "This is a room ID — paste it in “Join persistent room”",
+    "InviteInFriendField": "This is a share invite — open it via “Open invite”",
+    "FriendCodeInInviteField": "This is a friend code — paste it in “Friends → Add friend”",
+    "FriendRemoved": "This user removed you from friends",
     "Io": "File read or write error",
     "Network": "Network connection error",
     "Internal": "Internal application error"

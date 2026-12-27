@@ -56,7 +56,9 @@ export function mergeRoomEvents(
     byId.set(ev.id, ev);
   }
   for (const ev of incoming) {
-    if (!byId.has(ev.id)) {
+    const known = byId.get(ev.id);
+    // A direct-chat message becomes "delivered" once; never the other way back.
+    if (!known || (ev.delivered === true && known.delivered === false)) {
       byId.set(ev.id, ev);
     }
   }
@@ -252,6 +254,26 @@ export function applyRoomEventToRoomList(
   return changed ? next : (current as RoomDto[]);
 }
 
+/** Marks own direct-chat messages as delivered (`room://delivered`). */
+export function markDelivered(
+  current: readonly RoomEventDto[],
+  eventIds: readonly string[],
+): RoomEventDto[] {
+  const ids = new Set(eventIds);
+  let changed = false;
+  const next = current.map((ev) => {
+    if (!ids.has(ev.id) || ev.delivered !== false) return ev;
+    changed = true;
+    return { ...ev, delivered: true };
+  });
+  return changed ? next : (current as RoomEventDto[]);
+}
+
+/** Events of a direct chat (`dm` set) belong to «Друзья», never to the room list. */
+export function isDmEvent(event: Pick<RoomEventDto, 'dm' | 'room'>): boolean {
+  return (event.dm ?? null) !== null || event.room.startsWith('dm-');
+}
+
 export function applyPresenceToRoomList(
   current: readonly RoomDto[],
   presenceEvent: RoomPresenceEvent,
@@ -370,7 +392,9 @@ function ingestEventIntoRoom(event: RoomEventDto): void {
     });
   }
 
-  rawRooms.update((list) => applyRoomEventToRoomList(list, event, openId, alreadySeen));
+  if (!isDmEvent(event)) {
+    rawRooms.update((list) => applyRoomEventToRoomList(list, event, openId, alreadySeen));
+  }
 
   if (openId === event.room) {
     void api.roomMarkRead({ id: event.room }).catch(() => {});
@@ -591,7 +615,7 @@ export async function initRoomsStore(): Promise<UnlistenFn> {
       await events.onRoomEvent((event) => {
         ingestEventIntoRoom(event);
         // A room joined/created outside this window (another code path, restore): reload.
-        if (!get(rawRooms).some((r) => r.id === event.room)) {
+        if (!isDmEvent(event) && !get(rawRooms).some((r) => r.id === event.room)) {
           refreshUnknownRoom();
         }
       }),
@@ -603,6 +627,16 @@ export async function initRoomsStore(): Promise<UnlistenFn> {
           [presenceEvent.id]: presenceEvent.online,
         }));
         rawRooms.update((list) => applyPresenceToRoomList(list, presenceEvent));
+      }),
+    );
+    unlisteners.push(
+      await events.onRoomDelivered(({ id, event_ids }) => {
+        rawMessagesByRoom.update((map) => {
+          const existing = map[id];
+          if (!existing) return map;
+          const next = markDelivered(existing, event_ids);
+          return next === existing ? map : { ...map, [id]: next };
+        });
       }),
     );
   } catch {

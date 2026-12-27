@@ -22,6 +22,28 @@ pub enum CoreError {
     Internal(String),
     #[error("cancelled")]
     Cancelled,
+    #[error("invalid friend code")]
+    FriendCodeInvalid,
+    #[error("own friend code")]
+    FriendCodeOwn,
+    #[error("friend code already used or invalid")]
+    FriendCodeUsed,
+    #[error("friend code expired")]
+    FriendCodeExpired,
+    #[error("friend code revoked")]
+    FriendCodeRevoked,
+    #[error("a friend code was entered as a room ID")]
+    FriendCodeInRoomField,
+    #[error("a room ID was entered as a friend code")]
+    RoomIdInFriendField,
+    #[error("an invite was entered as a friend code")]
+    InviteInFriendField,
+    #[error("the user removed you from friends")]
+    FriendRemoved,
+    #[error("invalid friend key")]
+    FriendInvalid,
+    #[error("a friend code was entered as a share invite")]
+    FriendCodeInInviteField,
 }
 
 impl CoreError {
@@ -37,6 +59,17 @@ impl CoreError {
             Self::Network(_) => "Network",
             Self::Internal(_) => "Internal",
             Self::Cancelled => "Cancelled",
+            Self::FriendCodeInvalid => "FriendCodeInvalid",
+            Self::FriendCodeOwn => "FriendCodeOwn",
+            Self::FriendCodeUsed => "FriendCodeUsed",
+            Self::FriendCodeExpired => "FriendCodeExpired",
+            Self::FriendCodeRevoked => "FriendCodeRevoked",
+            Self::FriendCodeInRoomField => "FriendCodeInRoomField",
+            Self::RoomIdInFriendField => "RoomIdInFriendField",
+            Self::InviteInFriendField => "InviteInFriendField",
+            Self::FriendRemoved => "FriendRemoved",
+            Self::FriendInvalid => "FriendInvalid",
+            Self::FriendCodeInInviteField => "FriendCodeInInviteField",
         }
     }
 }

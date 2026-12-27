@@ -24,7 +24,7 @@ pub const MAX_BATCH: u32 = 1000;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound of one catch-up, to not loop forever on a misbehaving peer.
-const MAX_EVENTS: usize = 100_000;
+pub(crate) const MAX_EVENTS: usize = 100_000;
 
 #[derive(Debug, Serialize, Deserialize)]
 enum ClientMsg {
@@ -46,6 +46,11 @@ enum ServerMsg {
 /// What the server side needs from the rooms.
 pub(crate) trait SyncBackend: Send + Sync + 'static {
     fn room_by_topic(&self, topic: &[u8; 32]) -> Option<RoomSecret>;
+    /// `false` while saved rooms are still loading: no "unknown" answers yet, a
+    /// direct chat would read one as "the friend removed you".
+    fn restored(&self) -> bool {
+        true
+    }
     /// `false` = the room is full for this (unknown) client.
     fn admit(&self, room: &RoomSecret, client: &EndpointId) -> bool;
     fn events_after(
@@ -59,7 +64,9 @@ pub(crate) trait SyncBackend: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PullError {
     RoomFull,
-    /// Unreachable, does not know the room, or the exchange failed.
+    /// The peer answered that it does not know the room (a friend who removed the chat).
+    Unknown,
+    /// Unreachable or the exchange failed.
     Failed,
 }
 
@@ -113,7 +120,9 @@ impl SyncHandler {
             return None;
         };
         let Some(room) = self.backend.room_by_topic(&topic) else {
-            write(send, &ServerMsg::Unknown).await?;
+            if self.backend.restored() {
+                write(send, &ServerMsg::Unknown).await?;
+            }
             return None;
         };
         let nonce: [u8; 32] = rand::random();
@@ -169,8 +178,10 @@ pub(crate) async fn pull(
     let (mut send, mut recv) = conn.open_bi().await.map_err(|_| PullError::Failed)?;
     let topic = *room.topic_id().as_bytes();
     write(&mut send, &ClientMsg::Hello { topic }).await.ok_or(PullError::Failed)?;
-    let ServerMsg::Challenge { nonce } = read(&mut recv).await.ok_or(PullError::Failed)? else {
-        return Err(PullError::Failed);
+    let nonce = match read(&mut recv).await.ok_or(PullError::Failed)? {
+        ServerMsg::Challenge { nonce } => nonce,
+        ServerMsg::Unknown => return Err(PullError::Unknown),
+        _ => return Err(PullError::Failed),
     };
     let me = endpoint.id();
     let proof = sync_proof(&room.room_key(), &nonce, me.as_bytes());

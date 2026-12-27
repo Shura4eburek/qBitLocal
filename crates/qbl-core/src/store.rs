@@ -34,6 +34,82 @@ const CHANNEL_DOCS: Table<48> = TableDefinition::new("channel_docs");
 const CHANNEL_BLOBS: Table<48> = TableDefinition::new("channel_blobs");
 /// Publisher: last published seq per channel and kind (channel_id ‖ blake3(kind) → u64).
 const CHANNEL_PUB_DOCS: Table<48> = TableDefinition::new("channel_pub_docs");
+/// Friends by EndpointId (specs/004-friends-direct-messages, data-model FriendRecord).
+const FRIENDS: Table<32> = TableDefinition::new("friends");
+/// Direct chats by their derived room secret → [`DmRecord`]. Their events live in
+/// `room_events`; `rooms` never holds a direct chat.
+const DM_ROOMS: Table<16> = TableDefinition::new("dm_rooms");
+/// Own direct-chat events not yet acknowledged by the friend: secret ‖ lamport ‖ id → ().
+const DM_PENDING: Table<EVENT_KEY_LEN> = TableDefinition::new("dm_pending");
+/// Friend codes created here, by token → [`FriendCodeRecord`].
+const FRIEND_CODES: Table<16> = TableDefinition::new("friend_codes");
+/// Entered friend codes waiting for their creator, by creator EndpointId → [`FriendRedeem`].
+const FRIEND_REDEEMS: Table<32> = TableDefinition::new("friend_redeems");
+
+/// A friend (data-model.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendRecord {
+    pub endpoint_id: [u8; 32],
+    /// Last known nickname, ≤ 64 chars.
+    pub nickname: String,
+    /// Local name, ≤ 64 chars.
+    pub alias: Option<String>,
+    /// Unix seconds.
+    pub added_at: u64,
+    /// The friend removed us: sending is refused.
+    pub removed_by_peer: bool,
+}
+
+/// A direct chat (data-model.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmRecord {
+    pub friend: [u8; 32],
+    /// Unix seconds.
+    pub joined_at: u64,
+    /// Watermark: highest key of the last complete pull from the friend.
+    pub synced: Option<EventKey>,
+    /// Unread `Chat`/`FileShared` events of the friend.
+    pub unread: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodeState {
+    Active,
+    Redeemed { by: [u8; 32], at: u64 },
+    Revoked,
+}
+
+/// A friend code created on this node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendCodeRecord {
+    pub token: [u8; 16],
+    /// Unix seconds.
+    pub created_at: u64,
+    /// Unix seconds; `created_at` + 7 days.
+    pub expires_at: u64,
+    pub state: CodeState,
+}
+
+/// An entered friend code whose creator has not answered yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendRedeem {
+    /// The `qblf1…` text.
+    pub code: String,
+    /// Unix seconds.
+    pub added_at: u64,
+    pub last_error: Option<String>,
+}
+
+/// Result of [`Store::redeem_code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedeemOutcome {
+    /// Redeemed now, or earlier by the same node (a lost reply must not burn the code).
+    Accepted,
+    Used,
+    Expired,
+    Revoked,
+    Unknown,
+}
 
 /// Document state of one kind in a channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,7 +235,7 @@ pub struct RoomRecord {
 }
 
 /// Position of a room event in the log; ordered by (lamport, id).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EventKey {
     pub lamport: u64,
     pub id: [u8; 32],
@@ -229,6 +305,13 @@ impl Store {
         for table in [CHANNEL_DOCS, CHANNEL_BLOBS, CHANNEL_PUB_DOCS] {
             tx.open_table(table).map_err(db_err)?;
         }
+        for table in [FRIENDS, FRIEND_REDEEMS] {
+            tx.open_table(table).map_err(db_err)?;
+        }
+        for table in [DM_ROOMS, FRIEND_CODES] {
+            tx.open_table(table).map_err(db_err)?;
+        }
+        tx.open_table(DM_PENDING).map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(Self { db })
     }
@@ -440,6 +523,200 @@ impl Store {
         Ok(out)
     }
 
+    // ---- friends (specs/004-friends-direct-messages) ------------------------------------
+
+    pub fn put_friend(&self, rec: &FriendRecord) -> Result<()> {
+        self.put(FRIENDS, rec.endpoint_id, rec)
+    }
+
+    pub fn get_friend(&self, id: &[u8; 32]) -> Result<Option<FriendRecord>> {
+        self.get(FRIENDS, *id)
+    }
+
+    pub fn list_friends(&self) -> Result<Vec<FriendRecord>> {
+        self.list(FRIENDS)
+    }
+
+    pub fn delete_friend(&self, id: &[u8; 32]) -> Result<bool> {
+        self.delete(FRIENDS, *id)
+    }
+
+    pub fn put_dm(&self, secret: &[u8; 16], rec: &DmRecord) -> Result<()> {
+        self.put(DM_ROOMS, *secret, rec)
+    }
+
+    pub fn get_dm(&self, secret: &[u8; 16]) -> Result<Option<DmRecord>> {
+        self.get(DM_ROOMS, *secret)
+    }
+
+    /// Changes a direct-chat record inside one write transaction (concurrent pulls and
+    /// arrivals must not overwrite each other). Returns the new record, `None` if absent.
+    pub fn update_dm(&self, secret: &[u8; 16], f: impl FnOnce(&mut DmRecord)) -> Result<Option<DmRecord>> {
+        let tx = self.db.begin_write().map_err(db_err)?;
+        let out;
+        {
+            let mut table = tx.open_table(DM_ROOMS).map_err(db_err)?;
+            let rec: Option<DmRecord> = match table.get(*secret).map_err(db_err)? {
+                Some(v) => Some(decode(v.value())?),
+                None => None,
+            };
+            out = match rec {
+                Some(mut rec) => {
+                    f(&mut rec);
+                    table.insert(*secret, encode(&rec)?.as_slice()).map_err(db_err)?;
+                    Some(rec)
+                }
+                None => None,
+            };
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(out)
+    }
+
+    /// (secret, record) of every direct chat.
+    pub fn list_dms(&self) -> Result<Vec<([u8; 16], DmRecord)>> {
+        let tx = self.db.begin_read().map_err(db_err)?;
+        let table = tx.open_table(DM_ROOMS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            out.push((key.value(), decode(value.value())?));
+        }
+        Ok(out)
+    }
+
+    /// Removes a direct chat with its events, pending acks and cached peers.
+    pub fn delete_dm(&self, secret: &[u8; 16]) -> Result<bool> {
+        let tx = self.db.begin_write().map_err(db_err)?;
+        let existed;
+        {
+            let mut dms = tx.open_table(DM_ROOMS).map_err(db_err)?;
+            existed = dms.remove(*secret).map_err(db_err)?.is_some();
+            let mut peers = tx.open_table(ROOM_PEERS).map_err(db_err)?;
+            peers.remove(*secret).map_err(db_err)?;
+            let all = EventKey::MIN.encode(secret)..=EventKey::MAX.encode(secret);
+            let mut events = tx.open_table(ROOM_EVENTS).map_err(db_err)?;
+            events.retain_in(all.clone(), |_, _| false).map_err(db_err)?;
+            let mut pending = tx.open_table(DM_PENDING).map_err(db_err)?;
+            pending.retain_in(all, |_, _| false).map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(existed)
+    }
+
+    pub fn add_pending(&self, secret: &[u8; 16], key: &EventKey) -> Result<()> {
+        self.put(DM_PENDING, key.encode(secret), &())
+    }
+
+    /// Own events of the chat still waiting for an ack, oldest first.
+    pub fn pending_keys(&self, secret: &[u8; 16]) -> Result<Vec<EventKey>> {
+        let tx = self.db.begin_read().map_err(db_err)?;
+        let table = tx.open_table(DM_PENDING).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table
+            .range(EventKey::MIN.encode(secret)..=EventKey::MAX.encode(secret))
+            .map_err(db_err)?
+        {
+            let (key, _) = entry.map_err(db_err)?;
+            out.push(EventKey::decode(&key.value()));
+        }
+        Ok(out)
+    }
+
+    /// Drops pending events listed in `ids` or with a key ≤ `through`; returns the removed keys.
+    pub fn remove_pending(
+        &self,
+        secret: &[u8; 16],
+        ids: &[[u8; 32]],
+        through: Option<EventKey>,
+    ) -> Result<Vec<EventKey>> {
+        let keys = self.pending_keys(secret)?;
+        let gone: Vec<EventKey> = keys
+            .into_iter()
+            .filter(|k| ids.contains(&k.id) || through.is_some_and(|t| *k <= t))
+            .collect();
+        if gone.is_empty() {
+            return Ok(gone);
+        }
+        let tx = self.db.begin_write().map_err(db_err)?;
+        {
+            let mut table = tx.open_table(DM_PENDING).map_err(db_err)?;
+            for k in &gone {
+                table.remove(k.encode(secret)).map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(gone)
+    }
+
+    pub fn put_friend_code(&self, rec: &FriendCodeRecord) -> Result<()> {
+        self.put(FRIEND_CODES, rec.token, rec)
+    }
+
+    pub fn get_friend_code(&self, token: &[u8; 16]) -> Result<Option<FriendCodeRecord>> {
+        self.get(FRIEND_CODES, *token)
+    }
+
+    pub fn list_friend_codes(&self) -> Result<Vec<FriendCodeRecord>> {
+        self.list(FRIEND_CODES)
+    }
+
+    pub fn delete_friend_code(&self, token: &[u8; 16]) -> Result<bool> {
+        self.delete(FRIEND_CODES, *token)
+    }
+
+    /// Redeems a code for `by` in one write transaction (research R2).
+    pub fn redeem_code(&self, token: &[u8; 16], by: [u8; 32], now: u64) -> Result<RedeemOutcome> {
+        let tx = self.db.begin_write().map_err(db_err)?;
+        let outcome;
+        {
+            let mut table = tx.open_table(FRIEND_CODES).map_err(db_err)?;
+            let rec: Option<FriendCodeRecord> = match table.get(*token).map_err(db_err)? {
+                Some(v) => Some(decode(v.value())?),
+                None => None,
+            };
+            outcome = match rec {
+                None => RedeemOutcome::Unknown,
+                Some(rec) => match rec.state {
+                    CodeState::Redeemed { by: b, .. } if b == by => RedeemOutcome::Accepted,
+                    CodeState::Redeemed { .. } => RedeemOutcome::Used,
+                    CodeState::Revoked => RedeemOutcome::Revoked,
+                    CodeState::Active if now >= rec.expires_at => RedeemOutcome::Expired,
+                    CodeState::Active => {
+                        let new = FriendCodeRecord {
+                            state: CodeState::Redeemed { by, at: now },
+                            ..rec
+                        };
+                        table.insert(*token, encode(&new)?.as_slice()).map_err(db_err)?;
+                        RedeemOutcome::Accepted
+                    }
+                },
+            };
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(outcome)
+    }
+
+    pub fn put_friend_redeem(&self, creator: &[u8; 32], rec: &FriendRedeem) -> Result<()> {
+        self.put(FRIEND_REDEEMS, *creator, rec)
+    }
+
+    /// (creator, record) of every waiting code.
+    pub fn list_friend_redeems(&self) -> Result<Vec<([u8; 32], FriendRedeem)>> {
+        let tx = self.db.begin_read().map_err(db_err)?;
+        let table = tx.open_table(FRIEND_REDEEMS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            out.push((key.value(), decode(value.value())?));
+        }
+        Ok(out)
+    }
+
+    pub fn delete_friend_redeem(&self, creator: &[u8; 32]) -> Result<bool> {
+        self.delete(FRIEND_REDEEMS, *creator)
+    }
+
     fn put<const N: usize, V>(&self, def: Table<N>, key: [u8; N], value: &V) -> Result<()>
     where
         V: Serialize + ?Sized,
@@ -532,6 +809,122 @@ mod tests {
         assert_eq!(store.list_doc_states(&[1; 16]).unwrap(), vec![st]);
         store.put_pub_doc_seq(&[1; 16], "catalog", 4).unwrap();
         assert_eq!(store.get_pub_doc_seq(&[1; 16], "catalog").unwrap(), Some(4));
+    }
+
+    fn fixture_v003() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v003/state.redb")
+    }
+
+    fn v003_events() -> Vec<(EventKey, crate::room::event::SignedEvent)> {
+        use crate::room::event::{Body, SignedEvent, Unsigned};
+        let k = iroh::SecretKey::from_bytes(&[1; 32]);
+        let topic = *crate::room::id::RoomSecret([3; 16]).topic_id().as_bytes();
+        (1..=2u64)
+            .map(|lamport| {
+                let ev = Unsigned {
+                    room: topic,
+                    author: *k.public().as_bytes(),
+                    lamport,
+                    wall_time: 1_700_000_000 + lamport,
+                    body: Body::Chat { text: format!("msg {lamport}") },
+                };
+                let signed = SignedEvent::create(&k, &ev);
+                (EventKey { lamport, id: signed.id() }, signed)
+            })
+            .collect()
+    }
+
+    /// Writes the fixture with the tables of 003 only (no friend tables). Run once:
+    /// `cargo test -p qbl-core --lib store::tests::make_fixture_v003 -- --ignored`.
+    #[test]
+    #[ignore]
+    fn make_fixture_v003() {
+        let path = fixture_v003();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(&path);
+        let db = Database::create(&path).unwrap();
+        let tx = db.begin_write().unwrap();
+        {
+            for table in [SHARES, DOWNLOADS] {
+                tx.open_table(table).unwrap();
+            }
+            for table in [CHANNEL_DOCS, CHANNEL_BLOBS, CHANNEL_PUB_DOCS] {
+                tx.open_table(table).unwrap();
+            }
+            tx.open_table(CHANNELS).unwrap();
+            let rec = RoomRecord {
+                id: [3; 16],
+                name: "Old room".into(),
+                member_limit: 20,
+                created_by: Some(*iroh::SecretKey::from_bytes(&[1; 32]).public().as_bytes()),
+                joined_at: 1_700_000_000,
+                last_read: None,
+            };
+            tx.open_table(ROOMS).unwrap().insert([3; 16], encode(&rec).unwrap().as_slice()).unwrap();
+            tx.open_table(ROOM_PEERS)
+                .unwrap()
+                .insert([3; 16], encode(&[[9u8; 32]].as_slice()).unwrap().as_slice())
+                .unwrap();
+            let mut events = tx.open_table(ROOM_EVENTS).unwrap();
+            for (k, e) in v003_events() {
+                events.insert(k.encode(&[3; 16]), encode(&e).unwrap().as_slice()).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    /// A database of 003 (quickstart №13) opens; rooms and history are intact.
+    #[test]
+    fn fixture_v003_db_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::copy(fixture_v003(), dir.path().join(FILE_NAME)).unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let rooms = store.list_rooms().unwrap();
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].name, "Old room");
+        let events = store
+            .room_events_after::<crate::room::event::SignedEvent>(&[3; 16], None, 10)
+            .unwrap();
+        assert_eq!(events, v003_events());
+        assert_eq!(store.get_room_peers(&[3; 16]).unwrap(), vec![[9u8; 32]]);
+        assert!(store.list_friends().unwrap().is_empty());
+        assert!(store.list_dms().unwrap().is_empty());
+    }
+
+    #[test]
+    fn friend_codes_redeem_once_and_idempotently() {
+        let (_dir, store) = store();
+        let rec = FriendCodeRecord { token: [1; 16], created_at: 10, expires_at: 100, state: CodeState::Active };
+        store.put_friend_code(&rec).unwrap();
+        assert_eq!(store.redeem_code(&[9; 16], [2; 32], 20).unwrap(), RedeemOutcome::Unknown);
+        assert_eq!(store.redeem_code(&[1; 16], [2; 32], 20).unwrap(), RedeemOutcome::Accepted);
+        assert_eq!(store.redeem_code(&[1; 16], [2; 32], 30).unwrap(), RedeemOutcome::Accepted);
+        assert_eq!(store.redeem_code(&[1; 16], [3; 32], 30).unwrap(), RedeemOutcome::Used);
+        store.put_friend_code(&FriendCodeRecord { token: [4; 16], ..rec.clone() }).unwrap();
+        assert_eq!(store.redeem_code(&[4; 16], [2; 32], 100).unwrap(), RedeemOutcome::Expired);
+        store.put_friend_code(&FriendCodeRecord { token: [5; 16], state: CodeState::Revoked, ..rec }).unwrap();
+        assert_eq!(store.redeem_code(&[5; 16], [2; 32], 20).unwrap(), RedeemOutcome::Revoked);
+    }
+
+    #[test]
+    fn dm_pending_and_delete() {
+        let (_dir, store) = store();
+        let s = [7; 16];
+        store.put_dm(&s, &DmRecord { friend: [1; 32], joined_at: 1, synced: None, unread: 0 }).unwrap();
+        for k in [key(1, 1), key(2, 2), key(3, 3)] {
+            store.add_pending(&s, &k).unwrap();
+            store.append_room_event(&s, k, &"x".to_string()).unwrap();
+        }
+        store.add_pending(&[8; 16], &key(1, 1)).unwrap();
+        let gone = store.remove_pending(&s, &[[3; 32]], Some(key(1, 1))).unwrap();
+        assert_eq!(gone, vec![key(1, 1), key(3, 3)]);
+        assert_eq!(store.pending_keys(&s).unwrap(), vec![key(2, 2)]);
+        assert_eq!(store.list_dms().unwrap().len(), 1);
+        assert!(store.delete_dm(&s).unwrap());
+        assert!(store.pending_keys(&s).unwrap().is_empty());
+        assert!(store.room_events_after::<String>(&s, None, 10).unwrap().is_empty());
+        assert_eq!(store.pending_keys(&[8; 16]).unwrap().len(), 1);
+        assert!(store.list_rooms().unwrap().is_empty());
     }
 
     fn key(lamport: u64, id: u8) -> EventKey {

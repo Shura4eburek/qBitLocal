@@ -152,8 +152,31 @@ async fn forward_events(app: AppHandle, node: Node) {
                 app.emit("peers://update", json!({ "id": id, "peers": peers }))
             }
             CoreEvent::RoomEvent(v) => {
-                notify_room_message(&app, &node, &v);
+                if v["dm"].is_string() {
+                    notify_dm_message(&app, &node, &v);
+                } else {
+                    notify_room_message(&app, &node, &v);
+                }
                 app.emit("room://event", v)
+            }
+            CoreEvent::FriendUpdate(v) => {
+                // The core sends the id only; the UI gets the full FriendDto.
+                let id = v["endpoint_id"].as_str().unwrap_or_default();
+                match node.friend_get(id) {
+                    Ok(friend) => app.emit("friend://update", friend),
+                    Err(_) => Ok(()),
+                }
+            }
+            CoreEvent::FriendRemoved { endpoint_id } => {
+                app.emit("friend://removed", json!({ "endpoint_id": endpoint_id }))
+            }
+            CoreEvent::FriendPending(v) => app.emit("friend://pending", v),
+            CoreEvent::DmDelivered { id, event_ids } => {
+                app.emit("room://delivered", json!({ "id": id, "event_ids": event_ids }))
+            }
+            CoreEvent::DmCaughtUp { friend, count } => {
+                notify_dm_caught_up(&app, &node, &friend, count);
+                Ok(())
             }
             CoreEvent::RoomPresence { id, online } => {
                 app.emit("room://presence", json!({ "id": id, "online": online }))
@@ -229,6 +252,52 @@ fn notify_room_message(app: &AppHandle, node: &Node, ev: &serde_json::Value) {
         .body(format!("{author}: {text}"))
         .show()
     {
+        tracing::warn!("notification failed: {e}");
+    }
+}
+
+fn window_focused(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false)
+}
+
+fn friend_name(node: &Node, endpoint_id: &str) -> String {
+    node.friend_get(endpoint_id)
+        .map(|f| f.alias.unwrap_or(f.nickname))
+        .unwrap_or_default()
+}
+
+/// A live chat message of a friend (research R8): no age check, catch-up is summarized
+/// by [`notify_dm_caught_up`].
+fn notify_dm_message(app: &AppHandle, node: &Node, ev: &serde_json::Value) {
+    if !node.settings().notifications
+        || ev["mine"] == true
+        || ev["live"] != true
+        || ev["body"]["type"] != "Chat"
+        || window_focused(app)
+    {
+        return;
+    }
+    let name = friend_name(node, ev["dm"].as_str().unwrap_or_default());
+    let text: String = ev["body"]["text"].as_str().unwrap_or_default().chars().take(200).collect();
+    if let Err(e) = app.notification().builder().title(name).body(text).show() {
+        tracing::warn!("notification failed: {e}");
+    }
+}
+
+/// One notification for the messages a friend wrote while we were away.
+fn notify_dm_caught_up(app: &AppHandle, node: &Node, friend: &str, count: u32) {
+    if !node.settings().notifications || count == 0 || window_focused(app) {
+        return;
+    }
+    let ru = node.settings().language == qbl_core::settings::Language::Ru;
+    let body = if ru {
+        format!("Новых сообщений: {count}")
+    } else {
+        format!("New messages: {count}")
+    };
+    if let Err(e) = app.notification().builder().title(friend_name(node, friend)).body(body).show() {
         tracing::warn!("notification failed: {e}");
     }
 }
@@ -395,6 +464,15 @@ fn main() {
             commands::room_files,
             commands::room_presence,
             commands::room_mark_read,
+            commands::friend_code_create,
+            commands::friend_code_list,
+            commands::friend_code_revoke,
+            commands::friend_add,
+            commands::friend_pending,
+            commands::friend_pending_cancel,
+            commands::friend_list,
+            commands::friend_rename,
+            commands::friend_remove,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the app");

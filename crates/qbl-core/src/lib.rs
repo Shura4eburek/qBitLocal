@@ -7,6 +7,7 @@ pub mod channel;
 pub mod download;
 pub mod error;
 pub mod events;
+pub mod friend;
 pub(crate) mod hello;
 pub mod identity;
 pub mod invite;
@@ -139,6 +140,7 @@ pub(crate) struct Inner {
     pub watched: Mutex<Option<[u8; 32]>>,
     pub idle_override: Option<Duration>,
     pub rooms: room::Rooms,
+    pub friends: friend::Friends,
     /// Global download limit.
     pub download_limit: Arc<limits::RateLimiter>,
     /// `relay_url` and `use_dht` the network was started with.
@@ -360,6 +362,7 @@ impl Node {
             provider: provider.clone(),
         };
         let sync_backend = Arc::new(room::LateBackend::default());
+        let friend_backend = Arc::new(friend::proto::LateFriends::default());
         let rendezvous = match memory_rendezvous {
             Some(m) => Some(Arc::new(rendezvous::Rendezvous::Memory(m))),
             None if matches!(relay, RelayChoice::Disabled) => None,
@@ -373,6 +376,9 @@ impl Node {
             })
             .accept(room::sync::ALPN, room::sync::SyncHandler {
                 backend: sync_backend.clone(),
+            })
+            .accept(friend::proto::ALPN, friend::proto::FriendHandler {
+                backend: friend_backend.clone(),
             })
             .memory_lookup(lookup.clone())
             .bind()
@@ -394,6 +400,15 @@ impl Node {
         provider.set_online_check(rooms.online_check());
         let backend: Arc<dyn room::sync::SyncBackend> = rooms.shared.clone();
         let _ = sync_backend.0.set(backend);
+        let friends = friend::Friends::new(
+            identity.secret_key.clone(),
+            endpoint.clone(),
+            lookup.clone(),
+            db.clone(),
+            bus.clone(),
+            room::Rooms { shared: rooms.shared.clone() },
+        );
+        let _ = friend_backend.0.set(friends.backend());
 
         let channel_roots = Mutex::new(channel::stored_roots(&db));
         let inner = Arc::new(Inner {
@@ -418,6 +433,7 @@ impl Node {
             watched: Mutex::new(None),
             idle_override: idle_disconnect,
             rooms,
+            friends,
             download_limit: Arc::default(),
             started_net,
             paused_all: Mutex::new(None),
@@ -663,6 +679,7 @@ impl Node {
                 }
                 last_tick = std::time::Instant::now();
                 inner.rooms.tick(n).await;
+                inner.friends.tick(n).await;
                 if n.is_multiple_of(30) {
                     inner.swarm.announce().await;
                 }

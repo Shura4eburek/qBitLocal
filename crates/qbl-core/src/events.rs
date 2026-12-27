@@ -94,6 +94,23 @@ pub enum CoreEvent {
         home_relay: Option<String>,
         direct_addrs_count: usize,
     },
+    /// A friend was added or changed (nickname, online, unread, removed_by_peer): `FriendDto`.
+    FriendUpdate(serde_json::Value),
+    FriendRemoved {
+        endpoint_id: String,
+    },
+    /// Entered codes waiting for their creator: `FriendRedeemDto[]`.
+    FriendPending(serde_json::Value),
+    /// Own direct-chat events acknowledged by the friend.
+    DmDelivered {
+        id: String,
+        event_ids: Vec<String>,
+    },
+    /// A pull of a direct chat brought `count` new messages of the friend.
+    DmCaughtUp {
+        friend: String,
+        count: u32,
+    },
 }
 
 /// Fan-out of `CoreEvent`s. A slow subscriber gets `RecvError::Lagged` and loses old events.

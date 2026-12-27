@@ -31,6 +31,8 @@
 | <img src="docs/screenshots/share-detail.png" alt="Детали раздачи"> | <img src="docs/screenshots/room.png" alt="Комната"> |
 | **Настройки** | **Светлая тема** |
 | <img src="docs/screenshots/settings.png" alt="Настройки"> | <img src="docs/screenshots/transfers-light.png" alt="Светлая тема"> |
+| **Друзья** | **Личка с другом** |
+| <img src="docs/screenshots/friends.png" alt="Список друзей"> | <img src="docs/screenshots/friends-dm.png" alt="Личка"> |
 
 <sub>Скриншоты сделаны на демонстрационных данных. Промо-кадры собираются из них страницами <a href="docs/promo/scene.html">scene.html</a> (<code>#hero</code>) и <a href="docs/promo/scene2.html">scene2.html</a> (<code>#focus</code>, <code>#macro</code>, <code>#light</code>), окно 1600×900.</sub>
 
@@ -62,6 +64,8 @@
 ## Друзья и личка
 
 Личка — это чат с файлами строго на двоих: вы и друг. Работает как комната, но без ID, который можно переслать, и без посторонних.
+
+<p align="center"><img src="docs/screenshots/friends-dm.png" alt="Личка с другом: сообщения, файл и отметки «доставлено»" width="900"></p>
 
 **Как добавить друга**
 

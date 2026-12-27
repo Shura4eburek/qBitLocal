@@ -472,8 +472,8 @@
       <Button
         variant="ghost"
         size="sm"
-        aria-label={t('rooms.view.back')}
-        title={t('rooms.view.back')}
+        aria-label={t(isDm ? 'friends.dm.back' : 'rooms.view.back')}
+        title={t(isDm ? 'friends.dm.back' : 'rooms.view.back')}
         onclick={onBack}
       >
         <ArrowLeft size={15} />
@@ -606,7 +606,7 @@
                     {t('rooms.view.chat.loadOlder')}
                   </Button>
                 {:else if pagination.initialized}
-                  <span class="history-label">{t('rooms.view.chat.historyStart')}</span>
+                  <span class="history-label">{t(isDm ? 'friends.dm.historyStart' : 'rooms.view.chat.historyStart')}</span>
                 {/if}
               </div>
 

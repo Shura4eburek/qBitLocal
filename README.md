@@ -1,6 +1,11 @@
 <h1 align="center">qBitLocal</h1>
 
 <p align="center">
+  <a href="docs/promo/intro.mp4"><img src="docs/promo/intro.webp" alt="Видео о qBitLocal" width="900"></a><br>
+  <a href="docs/promo/intro.mp4">▶ Смотреть со звуком (45 с)</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/Shura4eburek/qBitLocal/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Shura4eburek/qBitLocal?label=%D1%80%D0%B5%D0%BB%D0%B8%D0%B7"></a>
   <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6">
   <img alt="Rust + Tauri 2" src="https://img.shields.io/badge/Rust-Tauri%202-orange">

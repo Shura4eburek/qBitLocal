@@ -1,9 +1,6 @@
 <h1 align="center">qBitLocal</h1>
 
-<p align="center">
-  <a href="docs/promo/intro.mp4"><img src="docs/promo/intro.webp" alt="Видео о qBitLocal" width="900"></a><br>
-  <a href="docs/promo/intro.mp4">▶ Смотреть со звуком (45 с)</a>
-</p>
+https://github.com/user-attachments/assets/925c136b-ad29-4761-888f-c49c6c5207e1
 
 <p align="center">
   <a href="https://github.com/Shura4eburek/qBitLocal/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Shura4eburek/qBitLocal?label=%D1%80%D0%B5%D0%BB%D0%B8%D0%B7"></a>

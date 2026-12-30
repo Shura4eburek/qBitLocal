@@ -10,13 +10,20 @@ use std::net::SocketAddr;
 use iroh::{
     Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
     address_lookup::MemoryLookup,
-    endpoint::presets,
+    endpoint::{QuicTransportConfig, VarInt, presets},
     protocol::{DynProtocolHandler, Router},
 };
 use iroh_blobs::{BlobsProtocol, api::Store, provider::events::EventSender};
 use iroh_gossip::Gossip;
 
 use crate::error::{CoreError, Result};
+
+/// Bytes a sender may have in flight on one stream, i.e. per round trip. A share is
+/// downloaded over one stream, and the default of noq (1.25 MB) caps it at 21 MB/s with
+/// a round trip of 59 ms; 16 MiB is enough for 1 Gbit/s up to about 130 ms.
+const STREAM_WINDOW: u32 = 16 * 1024 * 1024;
+/// The same for all streams of a connection: bounds the memory one peer can take.
+const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 
 /// Which relay servers to use.
 #[derive(Debug, Clone, Default)]
@@ -135,6 +142,12 @@ impl NetBuilder {
             Endpoint::builder(presets::Minimal)
         }
         .secret_key(cfg.secret_key.clone())
+        .transport_config(
+            QuicTransportConfig::builder()
+                .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
+                .receive_window(VarInt::from_u32(CONNECTION_WINDOW))
+                .build(),
+        )
         .relay_mode(cfg.relay.mode());
         if force_relay() {
             // No IP transports: every connection goes through the relay.

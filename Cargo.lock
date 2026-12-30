@@ -4777,7 +4777,7 @@ dependencies = [
 
 [[package]]
 name = "qbitlocal"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "qbl-core",
  "serde",
@@ -4801,7 +4801,7 @@ dependencies = [
 
 [[package]]
 name = "qbl-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4835,7 +4835,7 @@ dependencies = [
 
 [[package]]
 name = "qbl-tools"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "blake3",

@@ -134,6 +134,7 @@ npm install
 npm --prefix ui install
 npm run tauri dev                 # dev-режим
 cargo test --workspace            # тесты ядра (локальные узлы, без сети)
+cargo test --profile big-test -p qbl-core --test many_files   # большая раздача: 5 000 файлов, QBL_MANY_FILES=104000 — полный прогон
 npm --prefix ui test              # тесты UI
 npm run tauri build               # установщик → target/release/bundle/nsis/
 ```

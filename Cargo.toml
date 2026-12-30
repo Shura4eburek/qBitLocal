@@ -23,3 +23,11 @@ tracing = "0.1"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Big test runs (many_files): optimised, but built in parallel and without LTO.
+# The installer keeps using `release`.
+[profile.big-test]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

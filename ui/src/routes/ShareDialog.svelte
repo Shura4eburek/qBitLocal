@@ -14,11 +14,11 @@
     copyTextToClipboard,
     pickFileForShare,
     pickFolderForShare,
-    pickSaveInvitePath,
   } from '$lib/dialogs';
   import { formatAppError, isAppError, notifyError } from '$lib/errors';
   import { formatBytes } from '$lib/format';
   import { locale, t } from '$lib/i18n';
+  import { saveShareInvite } from '$lib/inviteFile';
   import { transferKey, transfers, upsertShare } from '$lib/stores/transfers';
 
   export interface ShareDialogProps {
@@ -238,10 +238,9 @@
     if (!shareId || !activeShare) return;
     savingInvite = true;
     try {
-      const savePath = await pickSaveInvitePath(activeShare.name);
-      if (!savePath) return;
-      await api.shareSaveInvite({ id: shareId, path: savePath });
-      toast.success(t('shareDialog.savedToast'));
+      if (await saveShareInvite(shareId, activeShare.name)) {
+        toast.success(t('shareDialog.savedToast'));
+      }
     } catch (err) {
       notifyError(err);
     } finally {

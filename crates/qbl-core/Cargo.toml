@@ -28,6 +28,8 @@ dirs = "7.0.0"
 postcard = { version = "1.2.0", features = ["use-std"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 fs4 = "0.13"
+# File list inside .qbl files.
+flate2 = "1"
 
 # HTTP with compiled-in roots on every target: fallback URLs of channel blobs
 # (specs/003-channel-docs-blobs research R6) and, on Android (Termux), the pkarr

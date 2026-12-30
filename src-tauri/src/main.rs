@@ -47,15 +47,9 @@ where
         if arg.to_ascii_lowercase().starts_with("qbl://") {
             return InviteV1::decode(arg).ok().map(|i| i.encode());
         }
-        let path = Path::new(arg);
-        let is_qbl = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("qbl"));
-        if is_qbl {
-            let contents = std::fs::read_to_string(path).ok()?;
-            return InviteV1::from_file_contents(&contents).ok().map(|i| i.encode());
-        }
-        None
+        // The whole file: the file list follows the invite line.
+        let contents = commands::read_invite_file(Path::new(arg)).ok()?;
+        InviteV1::from_file_contents(&contents).is_ok().then_some(contents)
     })
 }
 
@@ -443,6 +437,7 @@ fn main() {
             commands::share_stop,
             commands::share_invite,
             commands::share_save_invite,
+            commands::invite_read_file,
             commands::invite_inspect,
             commands::download_start,
             commands::download_list,
@@ -508,5 +503,44 @@ mod tests {
     #[test]
     fn rejects_bad_link() {
         assert_eq!(invite_from_args(["app", "qbl://invite/garbage"]), None);
+    }
+
+    fn temp_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("qbl-test-{}-{name}", std::process::id()))
+    }
+
+    fn sample_contents() -> String {
+        let invite = InviteV1::new([7; 32], "x".into(), 1, 1, vec![], 1);
+        format!("{}\nqbl-list1:abc\n", invite.encode())
+    }
+
+    #[test]
+    fn returns_the_whole_qbl_file() {
+        let path = temp_file("whole.QBL");
+        std::fs::write(&path, sample_contents()).unwrap();
+        let got = invite_from_args(["app".to_string(), path.display().to_string()]);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(got, Some(sample_contents()));
+    }
+
+    #[test]
+    fn rejects_wrong_extension() {
+        let path = temp_file("invite.txt");
+        std::fs::write(&path, sample_contents()).unwrap();
+        let got = commands::read_invite_file(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(got, Err(qbl_core::CoreError::InvalidInvite(_))));
+    }
+
+    #[test]
+    fn rejects_oversize_file() {
+        let path = temp_file("big.qbl");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(qbl_core::invite_file::MAX_FILE_BYTES + 1)
+            .unwrap();
+        let got = commands::read_invite_file(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(got, Err(qbl_core::CoreError::InvalidInvite(_))));
     }
 }

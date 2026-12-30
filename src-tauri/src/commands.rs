@@ -1,14 +1,16 @@
 //! Tauri commands of contracts/ipc.md (US1 + identity/settings/network).
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use qbl_core::events::{ConnType, OnlinePeer, PeerInfo};
 use qbl_core::friend::{FriendAdd, FriendCodeInfo, FriendInfo, FriendRedeemInfo};
 use qbl_core::room::{RoomFile, RoomInfo};
 use serde_json::Value;
 use qbl_core::invite::InviteV1;
+use qbl_core::invite_file::MAX_FILE_BYTES;
 use qbl_core::store::{DownloadRecord, DownloadState};
-use qbl_core::{IdentityInfo, NetStatus, Node, Settings, id_to_hex};
+use qbl_core::{CoreError, IdentityInfo, NetStatus, Node, Settings, id_to_hex};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -144,6 +146,38 @@ pub async fn share_save_invite(
 }
 
 // --- Invites & downloads --------------------------------------------------------------
+
+/// Whole contents of a `.qbl` file: a regular UTF-8 file of at most [`MAX_FILE_BYTES`].
+pub(crate) fn read_invite_file(path: &Path) -> qbl_core::Result<String> {
+    let invalid = |msg: &str| CoreError::InvalidInvite(msg.into());
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("qbl")) {
+        return Err(invalid("not a .qbl file"));
+    }
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(invalid("not a file"));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(invalid("the file is too large"));
+    }
+    // The file may grow after the check: never read past the limit.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(invalid("the file is too large"));
+    }
+    String::from_utf8(bytes).map_err(|_| invalid("the file is not UTF-8 text"))
+}
+
+#[tauri::command]
+pub async fn invite_read_file(path: PathBuf) -> CmdResult<InviteTextDto> {
+    let text = tauri::async_runtime::spawn_blocking(move || read_invite_file(&path))
+        .await
+        .map_err(AppError::internal)??;
+    Ok(InviteTextDto { text })
+}
 
 #[tauri::command]
 pub async fn invite_inspect(state: State<'_, AppState>, text: String) -> CmdResult<InvitePreviewDto> {

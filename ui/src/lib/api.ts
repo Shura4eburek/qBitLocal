@@ -94,7 +94,13 @@ export interface FileEntry {
 export interface InvitePreviewDto {
   name: string;
   size: number;
+  /** From the invite itself; known even when `files_known` is false. */
+  file_count: number;
   files: FileEntry[];
+  /** False when the file list did not arrive: only the whole share can be downloaded. */
+  files_known: boolean;
+  /** The `.qbl` file has a list, but it is damaged or belongs to another share. */
+  list_rejected: boolean;
 }
 
 export interface PeerDto {
@@ -406,6 +412,12 @@ export const api = {
   },
 
   // Invites & Downloads
+  /** Contents of a `.qbl` file dropped into the window. */
+  inviteReadFile(args: { path: string }): Promise<{ text: string }> {
+    return callCommand<{ text: string }>('invite_read_file', args);
+  },
+
+  /** `text`: a link or the whole contents of a `.qbl` file; the same goes for `downloadStart`. */
   inviteInspect(args: { text: string }): Promise<InvitePreviewDto> {
     return callCommand<InvitePreviewDto>('invite_inspect', args);
   },

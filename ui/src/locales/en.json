@@ -71,6 +71,7 @@
     "kindShare": "Share",
     "kindDownload": "Download",
     "copyInvite": "Copy invite",
+    "saveInvite": "Save .qbl",
     "inviteCopied": "Invite link copied",
     "folderOpened": "Folder opened",
     "dropTitle": "Drop to start",
@@ -167,7 +168,7 @@
     "readyTitle": "Invite is ready",
     "readyDescription": "Send the .qbl file or text link to a friend via any messenger.",
     "inviteLinkLabel": "Invite link",
-    "saveInvite": "Save invite",
+    "saveInvite": "Save .qbl",
     "copyLink": "Copy link",
     "savedToast": "Invite file saved",
     "copiedToast": "Invite link copied",
@@ -189,6 +190,8 @@
     "download": "Download",
     "startedToast": "Download “{name}” started",
     "noFilesSelected": "Select at least one file",
+    "listMissing": "The file list has not arrived: the sender is offline or there are too many files. You can download the whole share.",
+    "listRejected": "The file list in the .qbl is damaged or belongs to another share, and the sender has not answered yet. You can download the whole share.",
     "dropQblHint": "Could not read the .qbl file directly — choose it with “Choose .qbl” or paste the invite link."
   },
   "rooms": {

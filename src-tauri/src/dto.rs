@@ -124,8 +124,10 @@ pub struct InvitePreviewDto {
     pub root_hash: String,
     pub name: String,
     pub size: u64,
+    pub file_count: u32,
     pub files: Vec<FileEntry>,
     pub files_known: bool,
+    pub list_rejected: bool,
 }
 
 impl From<InvitePreview> for InvitePreviewDto {
@@ -134,8 +136,10 @@ impl From<InvitePreview> for InvitePreviewDto {
             root_hash: p.root_hash,
             name: p.name,
             size: p.size,
+            file_count: p.file_count,
             files: p.files,
             files_known: p.files_known,
+            list_rejected: p.list_rejected,
         }
     }
 }

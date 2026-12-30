@@ -39,6 +39,28 @@ async fn single_file_a_to_b() {
     a.shutdown().await;
 }
 
+/// The sender does not answer: name, size and file count still come from the invite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspect_without_sender_keeps_file_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lookup = MemoryLookup::new();
+    let a = start(&dirs(tmp.path(), "a"), &lookup, None).await;
+    let b = start(&dirs(tmp.path(), "b"), &lookup, None).await;
+    let root = tmp.path().join("src").join("dir");
+    for i in 0..3u64 {
+        write_pseudo_random(&root.join(format!("{i}.bin")), 1000, i + 1);
+    }
+    let share = a.create_share(&root).await.unwrap();
+    let invite = a.share_invite_text(&qbl_core::id_to_hex(&share.id)).await.unwrap();
+    a.shutdown().await;
+
+    let preview = b.inspect_invite(&invite).await.unwrap();
+    assert!(!preview.files_known);
+    assert!(preview.files.is_empty());
+    assert_eq!(preview.file_count, 3);
+    b.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nested_folder_and_subset() {
     let tmp = tempfile::tempdir().unwrap();

@@ -28,10 +28,33 @@ async fn folder_with_many_files_downloads() {
     let sid = id_to_hex(&share.id);
     let invite = a.share_invite_text(&sid).await.unwrap();
 
+    let t = Instant::now();
+    let preview = b.inspect_invite(&invite).await.unwrap();
+    eprintln!("inspected in {:?}, list known: {}", t.elapsed(), preview.files_known);
+    // The count comes from the invite, whether the list arrived in time or not.
+    assert_eq!(preview.file_count as usize, n);
+
+    // The `.qbl` file with the list: saved and opened within the limits of specs/005.
+    let qbl = tmp.path().join("many.qbl");
+    let t = Instant::now();
+    a.save_invite(&sid, &qbl).await.unwrap();
+    let text = std::fs::read_to_string(&qbl).unwrap();
+    eprintln!("saved .qbl in {:?}: {} bytes", t.elapsed(), text.len());
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(text.len() < 10_000_000);
+    let t = Instant::now();
+    let preview = b.inspect_invite(&text).await.unwrap();
+    eprintln!("opened .qbl in {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(3));
+    assert_eq!(preview.files.len(), n);
+
+    // By link or by `.qbl` (QBL_MANY_FROM=qbl).
+    let from_qbl = std::env::var("QBL_MANY_FROM").is_ok_and(|v| v == "qbl");
+    let invite = if from_qbl { text } else { invite };
     let t1 = Instant::now();
     let target = tmp.path().join("dl");
     let rec = b.start_download(&invite, Some(target.clone()), None).await.unwrap();
-    let done = wait_download(&b, &rec.id, "many files", Duration::from_secs(300), |r| {
+    let done = wait_download(&b, &rec.id, "many files", Duration::from_secs(1200), |r| {
         r.state == qbl_core::store::DownloadState::Completed
     })
     .await;

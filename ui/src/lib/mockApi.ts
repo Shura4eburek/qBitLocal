@@ -1285,9 +1285,9 @@ function stopTickerIfIdle(): void {
   }
 }
 
-let cachedBigInvitePreview: InvitePreviewDto | null = null;
+let cachedBigInvitePreview: MockInviteFiles | null = null;
 
-function getBigMockInvitePreview(): InvitePreviewDto {
+function getBigMockInvitePreview(): MockInviteFiles {
   if (cachedBigInvitePreview) {
     return cachedBigInvitePreview;
   }
@@ -1326,7 +1326,30 @@ function getBigMockInvitePreview(): InvitePreviewDto {
   return cachedBigInvitePreview;
 }
 
+/** Fills the fields that follow from the list: the mock sender normally answers in time. */
 function parseMockInvite(raw: string): InvitePreviewDto {
+  if (/mock:nolist$/i.test(raw.trim())) {
+    return {
+      name: 'Huge_Folder',
+      size: 216 * GiB,
+      file_count: 104_000,
+      files: [],
+      files_known: false,
+      list_rejected: false,
+    };
+  }
+  const [line, list] = raw.trim().split(/\s*\n\s*/);
+  const preview = parseMockInviteFiles(line);
+  const file_count = preview.files.length;
+  if (list === 'qbl-list1:bad') {
+    return { ...preview, file_count, files: [], files_known: false, list_rejected: true };
+  }
+  return { ...preview, file_count, files_known: true, list_rejected: false };
+}
+
+type MockInviteFiles = Pick<InvitePreviewDto, 'name' | 'size' | 'files'>;
+
+function parseMockInviteFiles(raw: string): MockInviteFiles {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw makeError('InvalidInvite', 'Invite text is empty');
@@ -1489,6 +1512,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       if (!share) throw makeError('NotFound', 'Share not found');
       return undefined as T;
     }
+
+    case 'invite_read_file':
+      return { text: 'qbl1mockinvite12345\nqbl-list1:AAAA\n' } as T;
 
     case 'invite_inspect': {
       const preview = parseMockInvite(String(args.text ?? ''));

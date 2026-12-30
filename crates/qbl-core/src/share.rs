@@ -16,7 +16,7 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh_blobs::api::Store as BlobStore;
 use iroh_blobs::api::TempTag;
-use iroh_blobs::api::blobs::AddPathOptions;
+use iroh_blobs::api::blobs::{AddPathOptions, BlobStatus};
 use iroh_blobs::api::proto::{AddProgressItem, ImportMode};
 use iroh_blobs::format::collection::Collection;
 use iroh_blobs::hashseq::HashSeq;
@@ -32,6 +32,7 @@ use crate::events::{CoreEvent, EventBus, PeerInfo, PeerState, ProgressBatcher, P
 use crate::hello::{Hello, Reply};
 use crate::limits::{Admit, Gate};
 use crate::invite::InviteV1;
+use crate::invite_file::{FileListV1, InviteFile};
 use crate::store::{ShareRecord, ShareState, Store};
 use crate::{CoreError, Node, Result, blocking, id_from_hex, id_to_hex, ierr, now_secs, run_db};
 
@@ -1424,11 +1425,60 @@ impl Node {
         Ok(self.share_invite(id).await?.encode())
     }
 
-    /// Writes the `.qbl` file.
+    /// Writes the `.qbl` file: the invite and the file list, so that the receiver sees the
+    /// files without asking this node. A list that does not fit is left out.
     pub async fn save_invite(&self, id: &str, path: impl AsRef<Path>) -> Result<()> {
-        let contents = self.share_invite(id).await?.to_file_contents();
-        tokio::fs::write(path.as_ref(), contents).await?;
-        Ok(())
+        let invite = self.share_invite(id).await?;
+        let contents = match self.invite_with_list(&invite).await {
+            Ok(contents) => contents,
+            Err(e) => {
+                tracing::warn!("invite saved without the file list: {e}");
+                invite.to_file_contents()
+            }
+        };
+        let path = path.as_ref().to_path_buf();
+        blocking(move || crate::settings::write_atomic(&path, contents.as_bytes())).await
+    }
+
+    async fn invite_with_list(&self, invite: &InviteV1) -> Result<String> {
+        let invite = invite.clone();
+        let store: &BlobStore = self.inner.blobs.as_ref();
+        let root = Hash::from_bytes(invite.root_hash);
+        let hash_seq = store.blobs().get_bytes(root).await.map_err(ierr)?;
+        let seq = HashSeq::try_from(hash_seq.clone()).map_err(ierr)?;
+        let meta_hash = seq
+            .get(0)
+            .ok_or_else(|| CoreError::Internal("empty collection".into()))?;
+        let meta = store.blobs().get_bytes(meta_hash).await.map_err(ierr)?;
+
+        // The manifest has the sizes; the store is asked only when it does not fit.
+        let files_in_seq = seq.len() - 1;
+        let (data_dir, rid, names_blob) = (self.inner.data_dir.clone(), invite.root_hash, meta.clone());
+        let known = blocking(move || {
+            let names = crate::invite_file::names_of(&names_blob, files_in_seq)?;
+            let files = read_manifest(&data_dir, &rid);
+            let same = files.len() == names.len() && files.iter().zip(&names).all(|(f, n)| f.name == *n);
+            Ok(same.then(|| files.iter().map(|f| f.size).collect::<Vec<u64>>()))
+        })
+        .await?;
+        let sizes = match known {
+            Some(sizes) => sizes,
+            None => {
+                let mut sizes = Vec::with_capacity(seq.len());
+                for hash in seq.iter().skip(1) {
+                    match store.blobs().status(hash).await.map_err(ierr)? {
+                        BlobStatus::Complete { size } => sizes.push(size),
+                        _ => return Err(CoreError::Internal("a shared file is missing".into())),
+                    }
+                }
+                sizes
+            }
+        };
+        blocking(move || {
+            let list = FileListV1::new(hash_seq.to_vec(), meta.to_vec(), sizes, &invite)?;
+            InviteFile::write(&invite, &list)
+        })
+        .await
     }
 
     /// Source files of an `Error` share can be inspected through the record state.

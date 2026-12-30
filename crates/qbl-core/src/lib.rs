@@ -11,6 +11,7 @@ pub mod friend;
 pub(crate) mod hello;
 pub mod identity;
 pub mod invite;
+pub mod invite_file;
 pub mod limits;
 pub mod net;
 pub(crate) mod rendezvous;

@@ -356,4 +356,52 @@ describe('10,000-file tree performance and correctness', () => {
     const sum = preview.files.reduce((acc, f) => acc + f.size, 0);
     expect(preview.size).toBe(sum);
   });
+
+  it('mock:nolist: список не пришёл, но число файлов известно', async () => {
+    const preview = await mockInvoke<InvitePreviewDto>('invite_inspect', { text: 'mock:nolist' });
+    expect(preview.files_known).toBe(false);
+    expect(preview.files).toEqual([]);
+    expect(preview.file_count).toBe(104_000);
+  });
+
+  it('handles 104,000 files (build, flatten, select all, aggregates) under 1500 ms (SC-001)', () => {
+    const count = 104_000;
+    const dirs = 200;
+    const subs = 5;
+    const files: FileEntry[] = new Array(count);
+    let expectedSize = 0;
+
+    for (let i = 0; i < count; i += 1) {
+      const dir = String(i % dirs).padStart(3, '0');
+      const sub = String(Math.floor(i / dirs) % subs).padStart(2, '0');
+      const size = 512 + ((i * 7919) % 4_194_304);
+      expectedSize += size;
+      files[i] = {
+        path: `Игра/dir_${dir}/sub_${sub}/file_${i}.bin`,
+        size,
+      };
+    }
+
+    const t0 = performance.now();
+    const index = buildFileTreeIndex(files);
+    const flat = flattenFileTree(index.roots, new Set());
+    const selected = selectAllFiles(index);
+    const aggregates = computeSelectionAggregates(index, selected);
+    const elapsedMs = performance.now() - t0;
+
+    console.info(
+      `[T022] 104,000 files pipeline took ${elapsedMs.toFixed(1)} ms (nodes: ${flat.length})`,
+    );
+
+    expect(index.totalFiles).toBe(count);
+    expect(index.totalSize).toBe(expectedSize);
+    expect(flat.length).toBe(1 + dirs + dirs * subs + count);
+    expect(selected.size).toBe(count);
+    expect(aggregates.totalFiles).toBe(count);
+    expect(aggregates.selectedCount).toBe(count);
+    expect(aggregates.selectedBytes).toBe(expectedSize);
+    expect(aggregates.allSelected).toBe(true);
+    expect(aggregates.someSelected).toBe(false);
+    expect(elapsedMs).toBeLessThan(1500);
+  });
 });

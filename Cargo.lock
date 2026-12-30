@@ -4810,6 +4810,7 @@ dependencies = [
  "data-encoding",
  "dirs 7.0.0",
  "ed25519-dalek",
+ "flate2",
  "fs4",
  "iroh",
  "iroh-blobs",

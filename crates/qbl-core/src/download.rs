@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use iroh::{Endpoint, EndpointId};
 use iroh_blobs::api::Store as BlobStore;
-use iroh_blobs::api::blobs::{ExportMode, ExportOptions};
+use iroh_blobs::api::blobs::{BlobStatus, ExportMode, ExportOptions};
 use iroh_blobs::api::downloader::{DownloadProgressItem, Shuffled};
 use iroh_blobs::format::collection::Collection;
 use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt, GetRequest};
@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::events::{CoreEvent, PeerInfo, PeerState, ProgressItem, TransferKind};
 use crate::invite::InviteV1;
+use crate::invite_file::{FileListV1, InviteFile, too_deep};
 use crate::share::{FileStamp, import_collection, load_members, seed_tag};
 use crate::store::{DownloadRecord, DownloadState, ShareRecord, ShareState};
 use crate::{
@@ -49,6 +50,9 @@ const PERSIST_EVERY: Duration = Duration::from_secs(2);
 const STORE_DIR: &str = ".qbl-store";
 const EXPORTED_MARKER: &str = "exported.txt";
 const MANIFEST_DIR: &str = "download-manifests";
+const LIST_DIR: &str = "download-lists";
+/// Bytes over the claimed sizes that are not yet a reason to distrust them.
+const SIZE_SLACK: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileEntry {
@@ -62,9 +66,14 @@ pub struct InvitePreview {
     pub root_hash: String,
     pub name: String,
     pub size: u64,
-    /// Empty and `files_known == false` when the provider is offline.
+    /// Number of files according to the invite; known even without the list.
+    pub file_count: u32,
+    /// Empty and `files_known == false` when the provider is offline or the list of a
+    /// large share did not arrive in time.
     pub files: Vec<FileEntry>,
     pub files_known: bool,
+    /// The `.qbl` file has a list, but it is damaged or belongs to another share.
+    pub list_rejected: bool,
 }
 
 /// A file of the collection with the size reported by the provider.
@@ -394,6 +403,25 @@ async fn pull_meta(
     Ok(())
 }
 
+async fn parse_invite(text: &str) -> Result<InviteFile> {
+    let text = text.to_owned();
+    // Unpacking and hashing the list of a large share takes a while.
+    blocking(move || InviteFile::parse(&text)).await
+}
+
+fn files_of(list: &FileListV1) -> Result<Vec<FileMeta>> {
+    Ok(list
+        .files()?
+        .into_iter()
+        .map(|(name, hash, size)| FileMeta { name, hash, size })
+        .collect())
+}
+
+/// File list of a download started from a `.qbl` file with a list.
+fn list_path(data_dir: &Path, id: &[u8; 32]) -> PathBuf {
+    data_dir.join(LIST_DIR).join(id_to_hex(id))
+}
+
 async fn load_files(store: &BlobStore, root: Hash) -> Result<Vec<FileMeta>> {
     let collection = Collection::load(root, store)
         .await
@@ -458,6 +486,8 @@ pub(crate) fn download_state_name(state: &DownloadState) -> (&'static str, Optio
 enum Outcome {
     /// Cancelled (pause, remove, shutdown).
     Stopped,
+    /// More data than the sizes of the `.qbl` file allow.
+    SizesWrong,
     Exported(Vec<ExportedFile>),
 }
 
@@ -761,12 +791,23 @@ impl Ctx {
         let store = FsStore::load(&dir)
             .await
             .map_err(|e| CoreError::Internal(format!("open download store: {e}")))?;
+        if let Err(e) = self.apply_list(store.as_ref(), root, &invite).await {
+            // Not fatal: the list is fetched from the provider as for a link.
+            tracing::warn!("saved file list: {e}");
+        }
         // While downloading, the verified part is served to the swarm from this store.
         if self.inner.serve_partial {
             self.inner.provider.serve_partial(&self.id, store.as_ref().clone());
             crate::announce_share(&self.inner, self.id);
         }
-        let res = self.transfer(&rec, root, &providers, &store, &dir).await;
+        let mut res = self.transfer(&rec, root, &providers, &store, &dir).await;
+        if matches!(res, Ok(Outcome::SizesWrong)) {
+            tracing::warn!("the sizes in the .qbl file are wrong, asking the sender");
+            res = match self.forget_sizes(store.as_ref()).await {
+                Ok(()) => self.transfer(&rec, root, &providers, &store, &dir).await,
+                Err(e) => Err(e),
+            };
+        }
         self.inner.provider.unserve_partial(&self.id);
         // Always close the store: it flushes the partial data that makes resume possible.
         let _ = store.shutdown().await;
@@ -776,8 +817,39 @@ impl Ctx {
         }
         match res? {
             Outcome::Stopped => Ok(()),
+            Outcome::SizesWrong => Err(CoreError::Internal("file sizes do not match".into())),
             Outcome::Exported(files) => self.finish(&rec, &invite, root, files, &dir).await,
         }
+    }
+
+    /// Puts the list saved by `start_download` into the download store, so that the
+    /// metadata step has nothing to fetch.
+    async fn apply_list(&self, store: &BlobStore, root: Hash, invite: &InviteV1) -> Result<()> {
+        let path = list_path(&self.inner.data_dir, &self.id);
+        let packed = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if meta_is_local(store, root).await.map_err(CoreError::Internal)? {
+            return Ok(());
+        }
+        let invite = invite.clone();
+        let (hash_seq, meta, sizes) =
+            blocking(move || Ok(FileListV1::unpack(&packed, &invite)?.into_parts())).await?;
+        store.add_bytes(meta).await.map_err(ierr)?;
+        store.add_bytes(hash_seq).await.map_err(ierr)?;
+        store_sizes(store, &sizes).await.map_err(CoreError::Internal)
+    }
+
+    /// Drops the sizes claimed by the `.qbl` file: the next metadata step gets proven ones.
+    async fn forget_sizes(&self, store: &BlobStore) -> Result<()> {
+        match tokio::fs::remove_file(list_path(&self.inner.data_dir, &self.id)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        store.tags().delete(SIZES_TAG).await.map_err(ierr)?;
+        Ok(())
     }
 
     async fn transfer(
@@ -829,6 +901,11 @@ impl Ctx {
         let total: u64 = selected.iter().map(|i| files[*i as usize].size).sum();
         self.update(move |r| r.total_bytes = total).await?;
         let request = content_request(root, rec.selected.as_deref());
+        // Sizes from a `.qbl` file are only claimed. The speed limit and the free space
+        // checks rely on them, so receiving more than they allow stops the attempt.
+        let claimed = tokio::fs::try_exists(list_path(&self.inner.data_dir, &self.id)).await?;
+        let service: u64 = files.iter().map(|f| f.name.len() as u64 + 64).sum();
+        let most = if claimed { total.saturating_add(service).saturating_add(SIZE_SLACK) } else { u64::MAX };
 
         // 2. Content.
         let mut meter = Meter::new(0);
@@ -843,7 +920,11 @@ impl Ctx {
                 .local_for_request(request.clone())
                 .await
                 .map_err(ierr)?;
-            let have = local.local_bytes().min(total);
+            let raw_have = local.local_bytes();
+            if raw_have > most {
+                return Ok(Outcome::SizesWrong);
+            }
+            let have = raw_have.min(total);
             self.live.store(have, Ordering::Relaxed);
             if local.is_complete() {
                 break;
@@ -935,7 +1016,11 @@ impl Ctx {
                                 downloading = true;
                                 self.set_state(DownloadState::Downloading).await?;
                             }
-                            let done = (have + n.saturating_sub(attempt_local)).min(total);
+                            let received = n.saturating_sub(attempt_local);
+                            if raw_have.saturating_add(received) > most {
+                                return Ok(Outcome::SizesWrong);
+                            }
+                            let done = (have + received).min(total);
                             // Download limit: not reading the progress stream holds the
                             // downloader back (bounded channel → QUIC flow control).
                             let prev = self.live.load(Ordering::Relaxed);
@@ -1051,6 +1136,13 @@ impl Ctx {
         let mut out = Vec::with_capacity(selected.len());
         for (idx, target) in selected.iter().zip(targets) {
             let file = &files[*idx as usize];
+            // The size of a list from a `.qbl` file is only a claim; this one is verified.
+            let size = match store.blobs().status(file.hash).await.map_err(ierr)? {
+                BlobStatus::Complete { size } => size,
+                // Exported before an interruption; the user may have moved it since.
+                _ if exported_before.contains(idx) => file.size,
+                _ => return Err(CoreError::Internal(format!("{} is not complete", file.name))),
+            };
             if self.cancel.is_cancelled() {
                 return Ok(Outcome::Stopped);
             }
@@ -1077,8 +1169,12 @@ impl Ctx {
             out.push(ExportedFile {
                 name: file.name.clone(),
                 path: target,
-                size: file.size,
+                size,
             });
+        }
+        let real: u64 = out.iter().map(|f| f.size).sum();
+        if real != total {
+            self.update(move |r| r.total_bytes = real).await?;
         }
         Ok(Outcome::Exported(out))
     }
@@ -1103,6 +1199,7 @@ impl Ctx {
             }
             let bytes = serde_json::to_vec(&manifest).map_err(ierr)?;
             crate::settings::write_atomic(&path, &bytes)?;
+            let _ = std::fs::remove_file(list_path(&data_dir, &id));
             Ok(manifest)
         })
         .await?;
@@ -1202,17 +1299,25 @@ async fn seed(inner: Arc<Inner>, root: Hash, stamps: Vec<FileStamp>, rec: ShareR
 // ---------------------------------------------------------------------------------------
 
 impl Node {
-    /// Resolves an invite: name and size always, the file list when the provider answers.
+    /// Resolves an invite (a link or the contents of a `.qbl` file): name, size and file
+    /// count always; the file list from the file itself or when the provider answers.
     pub async fn inspect_invite(&self, text: &str) -> Result<InvitePreview> {
-        let invite = InviteV1::decode(text)?;
+        let InviteFile { invite, list, list_rejected } = parse_invite(text).await?;
         let mut preview = InvitePreview {
             root_hash: id_to_hex(&invite.root_hash),
             name: invite.name.clone(),
             size: invite.total_size,
+            file_count: invite.file_count,
             files: Vec::new(),
             files_known: false,
+            list_rejected,
         };
-        if let Some(files) = self.fetch_files(&invite, INSPECT_TIMEOUT).await {
+        let files = match &list {
+            Some(list) => Some(files_of(list)?),
+            None => self.fetch_files(&invite, INSPECT_TIMEOUT).await,
+        };
+        // The dialog builds the tree recursively; such a share can still be taken whole.
+        if let Some(files) = files.filter(|l| !l.iter().any(|f| too_deep(&f.name))) {
             preview.files = files
                 .into_iter()
                 .map(|f| FileEntry {
@@ -1257,7 +1362,7 @@ impl Node {
         selected: Option<Vec<u32>>,
     ) -> Result<DownloadRecord> {
         let inner = &self.inner;
-        let invite = InviteV1::decode(text)?;
+        let InviteFile { invite, list, .. } = parse_invite(text).await?;
         let id = invite.root_hash;
         if let Some(rec) = inner.db(move |db| db.get_download(&id)).await? {
             return Ok(self.with_live(rec));
@@ -1275,7 +1380,10 @@ impl Node {
         }
         let needed = match &selected {
             None => invite.total_size,
-            Some(sel) => match self.fetch_files(&invite, INSPECT_TIMEOUT).await {
+            Some(sel) => match match &list {
+                Some(list) => Some(files_of(list)?),
+                None => self.fetch_files(&invite, INSPECT_TIMEOUT).await,
+            } {
                 Some(files) => {
                     if sel.iter().any(|i| *i as usize >= files.len()) {
                         return Err(CoreError::InvalidInvite("selected file does not exist".into()));
@@ -1306,6 +1414,17 @@ impl Node {
             // serving after the check (specs/002-update-channel FR-020).
             seeding: settings.keep_seeding_after_complete || inner.is_channel_root(&id),
         };
+        // The list must be there before the record: a restart in between finds both or none.
+        if let Some(list) = list {
+            let path = list_path(&inner.data_dir, &id);
+            blocking(move || {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                crate::settings::write_atomic(&path, &list.pack()?)
+            })
+            .await?;
+        }
         let saved = rec.clone();
         // A concurrent start of the same invite: the first record wins.
         let created = inner
@@ -1454,6 +1573,7 @@ impl Node {
                 }
             }
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(list_path(&data_dir, &id));
             Ok(())
         })
         .await?;

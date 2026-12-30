@@ -7,6 +7,7 @@
     ArrowUp,
     Clock,
     Copy,
+    Download,
     FileKey2,
     FolderOpen,
     HardDrive,
@@ -23,6 +24,7 @@
   import { notifyError } from '$lib/errors';
   import { formatBytes, formatEta, formatSpeed } from '$lib/format';
   import { locale, t } from '$lib/i18n';
+  import { saveShareInvite } from '$lib/inviteFile';
   import {
     openDownloadFolder,
     pauseTransfer,
@@ -239,6 +241,19 @@
     }
   }
 
+  async function handleSaveInvite(item: TransferItem) {
+    setKeyBusy(item.key, true);
+    try {
+      if (await saveShareInvite(item.id, item.name)) {
+        toast.success(t('shareDialog.savedToast'));
+      }
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setKeyBusy(item.key, false);
+    }
+  }
+
   async function handleOpenFolder(item: TransferItem) {
     try {
       await openDownloadFolder(item.id);
@@ -275,7 +290,11 @@
     const first = paths[0];
     if (!first) return;
     if (first.toLowerCase().endsWith('.qbl')) {
-      onOpenInvite(first);
+      // The drop gives a path: the dialog needs the contents.
+      api
+        .inviteReadFile({ path: first })
+        .then(({ text }) => onOpenInvite(text))
+        .catch(notifyError);
     } else {
       onOpenShare(first);
     }
@@ -580,6 +599,17 @@
                   onclick={() => handleCopyInvite(item)}
                 >
                   <Copy size={14} />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  disabled={busy}
+                  title={t('transfers.saveInvite')}
+                  aria-label={t('transfers.saveInvite')}
+                  onclick={() => handleSaveInvite(item)}
+                >
+                  <Download size={14} />
                 </Button>
               {/if}
 

@@ -31,6 +31,7 @@
   } from '$lib/fileTree';
   import { formatBytes } from '$lib/format';
   import { locale, t } from '$lib/i18n';
+  import { inviteLine } from '$lib/inviteFile';
   import { settings } from '$lib/stores/settings';
   import { upsertDownload } from '$lib/stores/transfers';
 
@@ -61,6 +62,8 @@
   const treeIdPrefix = `qbl-tree-${Math.random().toString(36).slice(2, 9)}`;
 
   let inviteText = $state('');
+  /** Whole contents of the opened `.qbl` file; the input shows only its first line. */
+  let fileText: string | null = null;
   let inspecting = $state(false);
   let inspectError = $state<string | null>(null);
   let preview = $state<InvitePreviewDto | null>(null);
@@ -85,7 +88,11 @@
     treeIndex ? computeSelectionAggregates(treeIndex, selectedIndices) : EMPTY_AGGREGATES,
   );
 
-  const totalFiles = $derived(treeIndex?.totalFiles ?? 0);
+  // Without the list (sender offline, or a huge share) only the whole share can be downloaded.
+  const listMissing = $derived(preview !== null && !preview.files_known);
+  const totalFiles = $derived(
+    preview && !preview.files_known ? preview.file_count : (treeIndex?.totalFiles ?? 0),
+  );
   const selectedCount = $derived(selectionAggregates.selectedCount);
   const selectedBytes = $derived(selectionAggregates.selectedBytes);
   const allSelected = $derived(selectionAggregates.allSelected);
@@ -127,6 +134,7 @@
   function resetState() {
     inspectToken += 1;
     inviteText = '';
+    fileText = null;
     inspecting = false;
     inspectError = null;
     preview = null;
@@ -176,21 +184,31 @@
       resetState();
       lastAppliedInitialText = initialText ?? null;
       if (initialText) {
-        inviteText = initialText;
-        void inspectInvite(initialText);
+        applyText(initialText);
       }
     } else if (open && wasOpen && initialText && initialText !== lastAppliedInitialText) {
       lastAppliedInitialText = initialText;
-      inviteText = initialText;
-      void inspectInvite(initialText);
+      applyText(initialText);
     } else if (!open && wasOpen) {
       wasOpen = false;
       lastAppliedInitialText = null;
     }
   });
 
-  async function inspectInvite(rawText: string) {
-    const trimmed = rawText.trim();
+  function applyText(text: string) {
+    fileText = text;
+    inviteText = inviteLine(text);
+    void inspectInvite();
+  }
+
+  /** What goes to the core. Editing the input drops the file. */
+  function currentText(): string {
+    const line = inviteText.trim();
+    return fileText !== null && inviteLine(fileText) === line ? fileText.trim() : line;
+  }
+
+  async function inspectInvite() {
+    const trimmed = currentText();
     if (!trimmed) {
       preview = null;
       inspectError = null;
@@ -232,14 +250,14 @@
 
   function handleInspectSubmit(event: Event) {
     event.preventDefault();
-    void inspectInvite(inviteText);
+    void inspectInvite();
   }
 
   function handlePaste(event: ClipboardEvent) {
     const pasted = event.clipboardData?.getData('text');
     if (pasted && pasted.trim()) {
       queueMicrotask(() => {
-        void inspectInvite(inviteText);
+        void inspectInvite();
       });
     }
   }
@@ -255,9 +273,7 @@
     if (!file) return;
 
     try {
-      const text = (await file.text()).trim();
-      inviteText = text;
-      await inspectInvite(text);
+      applyText(await file.text());
     } catch (err) {
       inspectError = formatAppError(err);
     }
@@ -433,18 +449,18 @@
   }
 
   async function handleStartDownload() {
-    if (!preview || selectedCount === 0) return;
+    if (!preview || (selectedCount === 0 && !listMissing)) return;
 
     starting = true;
     startError = null;
 
     try {
-      const selectedArg = allSelected
+      const selectedArg = allSelected || listMissing
         ? undefined
         : [...selectedIndices].sort((a, b) => a - b);
 
       const dto = await api.downloadStart({
-        text: inviteText.trim(),
+        text: currentText(),
         targetDir: targetDir.trim() || undefined,
         selected: selectedArg,
       });
@@ -531,116 +547,124 @@
           </Badge>
         </div>
 
-        {#if totalFiles > 1}
-          <div class="tree-toolbar">
-            <label class="checkbox-label">
-              <input
-                type="checkbox"
-                class="checkbox"
-                checked={allSelected}
-                use:setIndeterminate={someSelected}
-                onchange={toggleSelectAll}
-              />
-              <span>{t('openInviteDialog.selectAll')}</span>
-            </label>
-            <span class="selected-summary tabular-nums">
-              {t('openInviteDialog.selectedSummary', {
-                selected: selectedCount,
-                total: totalFiles,
-                size: formatBytes(selectedBytes, $locale),
-              })}
-            </span>
+        {#if listMissing}
+          <p class="list-missing">
+            {preview.list_rejected
+              ? t('openInviteDialog.listRejected')
+              : t('openInviteDialog.listMissing')}
+          </p>
+        {:else}
+          {#if totalFiles > 1}
+            <div class="tree-toolbar">
+              <label class="checkbox-label">
+                <input
+                  type="checkbox"
+                  class="checkbox"
+                  checked={allSelected}
+                  use:setIndeterminate={someSelected}
+                  onchange={toggleSelectAll}
+                />
+                <span>{t('openInviteDialog.selectAll')}</span>
+              </label>
+              <span class="selected-summary tabular-nums">
+                {t('openInviteDialog.selectedSummary', {
+                  selected: selectedCount,
+                  total: totalFiles,
+                  size: formatBytes(selectedBytes, $locale),
+                })}
+              </span>
+            </div>
+          {/if}
+
+          <div
+            bind:this={treeListEl}
+            class="tree-list"
+            role="tree"
+            tabindex="0"
+            aria-label={preview.name}
+            aria-multiselectable="true"
+            aria-activedescendant={activeDescendantId}
+            onscroll={handleTreeScroll}
+            onkeydown={handleTreeKeydown}
+            onfocusin={() => (treeHasFocus = true)}
+            onfocusout={handleTreeBlur}
+          >
+            {#if virtualWindow.topSpacerHeight > 0}
+              <div
+                class="tree-spacer"
+                style:height="{virtualWindow.topSpacerHeight}px"
+                aria-hidden="true"
+              ></div>
+            {/if}
+
+            {#each visibleNodes as node, offset (node.id)}
+              {@const rowIndex = virtualWindow.startIndex + offset}
+              {@const checkState = getNodeCheckState(node, selectedIndices, selectionAggregates)}
+              <div
+                id={rowDomId(rowIndex)}
+                class="tree-row"
+                class:is-active={treeHasFocus && rowIndex === safeFocusedIndex}
+                role="treeitem"
+                tabindex="-1"
+                aria-level={node.depth + 1}
+                aria-posinset={rowIndex + 1}
+                aria-setsize={flatNodes.length}
+                aria-selected={checkState === 'checked'}
+                aria-expanded={node.isDir ? !collapsedDirs.has(node.id) : undefined}
+                style:height="{ROW_HEIGHT}px"
+                style:padding-left="calc(var(--space-3) + var(--space-4) * {node.depth})"
+                onpointerdown={() => (focusedIndex = rowIndex)}
+              >
+                {#if node.isDir}
+                  <button
+                    type="button"
+                    tabindex="-1"
+                    class="chevron-btn"
+                    aria-label={node.name}
+                    onclick={() => toggleDirCollapsed(node.id)}
+                  >
+                    {#if collapsedDirs.has(node.id)}
+                      <ChevronRight size={14} />
+                    {:else}
+                      <ChevronDown size={14} />
+                    {/if}
+                  </button>
+                {:else}
+                  <span class="chevron-spacer" aria-hidden="true"></span>
+                {/if}
+
+                <input
+                  type="checkbox"
+                  tabindex="-1"
+                  class="checkbox"
+                  aria-label={node.name}
+                  checked={checkState === 'checked'}
+                  use:setIndeterminate={checkState === 'indeterminate'}
+                  onchange={() => handleToggleNodeSelection(node)}
+                />
+
+                <span class="node-icon" aria-hidden="true">
+                  {#if node.isDir}
+                    <Folder size={14} />
+                  {:else}
+                    <FileIcon size={14} />
+                  {/if}
+                </span>
+
+                <span class="node-name" title={node.name}>{node.name}</span>
+                <span class="node-size tabular-nums">{formatBytes(node.size, $locale)}</span>
+              </div>
+            {/each}
+
+            {#if virtualWindow.bottomSpacerHeight > 0}
+              <div
+                class="tree-spacer"
+                style:height="{virtualWindow.bottomSpacerHeight}px"
+                aria-hidden="true"
+              ></div>
+            {/if}
           </div>
         {/if}
-
-        <div
-          bind:this={treeListEl}
-          class="tree-list"
-          role="tree"
-          tabindex="0"
-          aria-label={preview.name}
-          aria-multiselectable="true"
-          aria-activedescendant={activeDescendantId}
-          onscroll={handleTreeScroll}
-          onkeydown={handleTreeKeydown}
-          onfocusin={() => (treeHasFocus = true)}
-          onfocusout={handleTreeBlur}
-        >
-          {#if virtualWindow.topSpacerHeight > 0}
-            <div
-              class="tree-spacer"
-              style:height="{virtualWindow.topSpacerHeight}px"
-              aria-hidden="true"
-            ></div>
-          {/if}
-
-          {#each visibleNodes as node, offset (node.id)}
-            {@const rowIndex = virtualWindow.startIndex + offset}
-            {@const checkState = getNodeCheckState(node, selectedIndices, selectionAggregates)}
-            <div
-              id={rowDomId(rowIndex)}
-              class="tree-row"
-              class:is-active={treeHasFocus && rowIndex === safeFocusedIndex}
-              role="treeitem"
-              tabindex="-1"
-              aria-level={node.depth + 1}
-              aria-posinset={rowIndex + 1}
-              aria-setsize={flatNodes.length}
-              aria-selected={checkState === 'checked'}
-              aria-expanded={node.isDir ? !collapsedDirs.has(node.id) : undefined}
-              style:height="{ROW_HEIGHT}px"
-              style:padding-left="calc(var(--space-3) + var(--space-4) * {node.depth})"
-              onpointerdown={() => (focusedIndex = rowIndex)}
-            >
-              {#if node.isDir}
-                <button
-                  type="button"
-                  tabindex="-1"
-                  class="chevron-btn"
-                  aria-label={node.name}
-                  onclick={() => toggleDirCollapsed(node.id)}
-                >
-                  {#if collapsedDirs.has(node.id)}
-                    <ChevronRight size={14} />
-                  {:else}
-                    <ChevronDown size={14} />
-                  {/if}
-                </button>
-              {:else}
-                <span class="chevron-spacer" aria-hidden="true"></span>
-              {/if}
-
-              <input
-                type="checkbox"
-                tabindex="-1"
-                class="checkbox"
-                aria-label={node.name}
-                checked={checkState === 'checked'}
-                use:setIndeterminate={checkState === 'indeterminate'}
-                onchange={() => handleToggleNodeSelection(node)}
-              />
-
-              <span class="node-icon" aria-hidden="true">
-                {#if node.isDir}
-                  <Folder size={14} />
-                {:else}
-                  <FileIcon size={14} />
-                {/if}
-              </span>
-
-              <span class="node-name" title={node.name}>{node.name}</span>
-              <span class="node-size tabular-nums">{formatBytes(node.size, $locale)}</span>
-            </div>
-          {/each}
-
-          {#if virtualWindow.bottomSpacerHeight > 0}
-            <div
-              class="tree-spacer"
-              style:height="{virtualWindow.bottomSpacerHeight}px"
-              aria-hidden="true"
-            ></div>
-          {/if}
-        </div>
       </div>
 
       <div class="target-row">
@@ -673,7 +697,7 @@
     <Button
       variant="primary"
       loading={starting}
-      disabled={!preview || selectedCount === 0 || inspecting}
+      disabled={!preview || (selectedCount === 0 && !listMissing) || inspecting}
       onclick={handleStartDownload}
     >
       <Download size={15} />
@@ -706,6 +730,13 @@
     align-items: center;
     gap: var(--space-2);
     padding-top: calc(var(--text-sm) * var(--leading-tight) + var(--space-1-5));
+  }
+
+  .list-missing {
+    margin: 0;
+    padding: var(--space-3) var(--space-4);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
   }
 
   .preview-card {

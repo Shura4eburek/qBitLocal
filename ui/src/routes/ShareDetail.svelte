@@ -6,6 +6,7 @@
     ArrowUp,
     Clock,
     Copy,
+    Download,
     FolderOpen,
     Pause,
     Play,
@@ -18,6 +19,7 @@
   import { notifyError } from '$lib/errors';
   import { formatBytes, formatEta, formatSpeed } from '$lib/format';
   import { locale, t } from '$lib/i18n';
+  import { saveShareInvite } from '$lib/inviteFile';
   import {
     connTypeBadgeVariant,
     formatRtt,
@@ -212,6 +214,19 @@
     }
   }
 
+  async function handleSaveInvite() {
+    busy = true;
+    try {
+      if (await saveShareInvite(transfer.id, transfer.name)) {
+        toast.success(t('shareDialog.savedToast'));
+      }
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function handlePause() {
     busy = true;
     try {
@@ -363,6 +378,10 @@
         <Button variant="secondary" size="sm" disabled={busy} onclick={handleCopyInvite}>
           <Copy size={14} />
           {t('transfers.copyInvite')}
+        </Button>
+        <Button variant="secondary" size="sm" disabled={busy} onclick={handleSaveInvite}>
+          <Download size={14} />
+          {t('transfers.saveInvite')}
         </Button>
       {/if}
 
